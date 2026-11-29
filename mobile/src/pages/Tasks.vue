@@ -19,10 +19,8 @@ import {
   state,
 } from "../api/client";
 import { chineseError } from "../api/errorMessages";
-import { confirmAssignedTodo } from "../api/nativeAssignment";
 import { isEmployeeAccount, withDirectoryDetails } from "../api/people";
 import { beijingTime } from "../api/time";
-import { insideWeCom, viewWeComTodo } from "../api/wecom";
 import PeoplePicker from "../components/PeoplePicker.vue";
 import StatusTag from "../components/StatusTag.vue";
 
@@ -48,7 +46,6 @@ const evidence = ref<any[]>([]);
 const uploading = ref(false);
 const sending = ref(false);
 const idempotencyKey = ref(clientId());
-const nativeTodo = ref<any>(null);
 
 const editOpen = ref(false);
 const editForm = ref<any>(null);
@@ -218,15 +215,7 @@ async function openDetail(id: string, background = false) {
   explanation.value = "";
   evidence.value = [];
   idempotencyKey.value = clientId();
-  nativeTodo.value = null;
   detailOpen.value = true;
-  if (!archived?.history_only) {
-    api(`/tasks/${id}/native-todo`, "GET", undefined, { background: true })
-      .then((info) => {
-        if (gen === detailGen) nativeTodo.value = info;
-      })
-      .catch(() => {});
-  }
 }
 
 function closeDetail() {
@@ -253,7 +242,13 @@ const canApply = computed(
 
 const moreActions = computed(() => {
   const t = selected.value;
-  if (!t || historyView.value || t.history_only || t.closed_at || t.withdrawn_at)
+  if (
+    !t ||
+    historyView.value ||
+    t.history_only ||
+    t.closed_at ||
+    t.withdrawn_at
+  )
     return [];
   const actions: any[] = [];
   if (t.can_edit) actions.push({ name: "调整期限 / 责任人", key: "edit" });
@@ -426,18 +421,6 @@ async function previewEvidenceFile(id: string) {
   }
 }
 
-async function triggerNativeTodo() {
-  const t = selected.value;
-  if (!t) return;
-  if (nativeTodo.value?.link?.todo_id && insideWeCom()) {
-    await viewWeComTodo(nativeTodo.value.link.todo_id);
-    return;
-  }
-  const result = await confirmAssignedTodo({ id: t.id, version: t.version });
-  showToast(result.message);
-  await openDetail(t.id, true);
-}
-
 watch([reminderDay, historyView], () => {
   if (reminderDay.value) mine.value = true;
   q.value = "";
@@ -510,7 +493,16 @@ onMounted(() =>
         </div>
 
         <div class="m-search-box">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="#9ca3af"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
             <circle cx="11" cy="11" r="7" />
             <line x1="20" y1="20" x2="16.65" y2="16.65" />
           </svg>
@@ -607,7 +599,16 @@ onMounted(() =>
                 </div>
                 <div class="task-meta">
                   <span class="task-meta-line tabular">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.9"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
                       <rect x="3" y="4" width="18" height="17" rx="3" />
                       <line x1="8" y1="2" x2="8" y2="6" />
                       <line x1="16" y1="2" x2="16" y2="6" />
@@ -615,7 +616,17 @@ onMounted(() =>
                     </svg>
                     截止 {{ t.due_date || "未设置" }} · {{ meetingTitle(t) }}
                   </span>
-                  <svg class="m-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    class="m-chevron"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="9 18 15 12 9 6" />
                   </svg>
                 </div>
@@ -641,12 +652,25 @@ onMounted(() =>
                 <div class="task-top">
                   <p class="task-content m-work-text">{{ t.content }}</p>
                   <StatusTag v-if="t.withdrawn_at" value="已撤回" tone="gray" />
-                  <StatusTag v-else-if="t.has_pending_request" value="待验证" tone="amber" />
+                  <StatusTag
+                    v-else-if="t.has_pending_request"
+                    value="待验证"
+                    tone="amber"
+                  />
                   <StatusTag v-else :value="taskStatus(t)" />
                 </div>
                 <div class="task-meta">
                   <span class="task-meta-line tabular">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.9"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
                       <rect x="3" y="4" width="18" height="17" rx="3" />
                       <line x1="8" y1="2" x2="8" y2="6" />
                       <line x1="16" y1="2" x2="16" y2="6" />
@@ -654,7 +678,17 @@ onMounted(() =>
                     </svg>
                     截止 {{ t.due_date || "未设置" }} · {{ meetingTitle(t) }}
                   </span>
-                  <svg class="m-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    class="m-chevron"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="9 18 15 12 9 6" />
                   </svg>
                 </div>
@@ -670,12 +704,18 @@ onMounted(() =>
             :disabled="busy"
             @click="loadMore"
           >
-            {{ busy ? "加载中…" : `加载更多（已显示 ${rows.length}/${total}）` }}
+            {{
+              busy ? "加载中…" : `加载更多（已显示 ${rows.length}/${total}）`
+            }}
           </button>
         </template>
 
         <div v-else class="m-empty">
-          {{ historyView ? "当前筛选条件下暂无历史任务单" : "太棒了，当前没有待办任务" }}
+          {{
+            historyView
+              ? "当前筛选条件下暂无历史任务单"
+              : "太棒了，当前没有待办任务"
+          }}
         </div>
       </section>
     </van-pull-refresh>
@@ -765,7 +805,9 @@ onMounted(() =>
             </div>
             <div v-if="selected.deliverable" style="grid-column: 1 / -1">
               <div class="m-muted">输出物要求</div>
-              <div class="detail-val m-work-text">{{ selected.deliverable }}</div>
+              <div class="detail-val m-work-text">
+                {{ selected.deliverable }}
+              </div>
             </div>
             <div v-if="selected.requirements" style="grid-column: 1 / -1">
               <div class="m-muted">补充说明</div>
@@ -779,44 +821,12 @@ onMounted(() =>
             </div>
           </div>
 
-          <!-- WeCom Native Todo -->
+          <!-- Completion & Verification Timeline -->
           <div
-            v-if="nativeTodo && (nativeTodo.link || nativeTodo.can_create)"
+            v-if="selected.requests?.length"
             class="m-card"
             style="padding: 12px"
           >
-            <div
-              style="
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                gap: 8px;
-              "
-            >
-              <div>
-                <div style="font-size: 13px; font-weight: 600">
-                  企业微信原生待办
-                </div>
-                <div class="m-muted">
-                  {{
-                    nativeTodo.link
-                      ? "已关联企业微信待办"
-                      : "可在企业微信中确认创建原生待办"
-                  }}
-                </div>
-              </div>
-              <button
-                type="button"
-                class="m-btn m-btn-sm m-btn-soft"
-                @click="run(triggerNativeTodo)"
-              >
-                {{ nativeTodo.link ? "查看待办" : "创建企微待办" }}
-              </button>
-            </div>
-          </div>
-
-          <!-- Completion & Verification Timeline -->
-          <div v-if="selected.requests?.length" class="m-card" style="padding: 12px">
             <div style="font-size: 13px; font-weight: 700; margin-bottom: 10px">
               申请与验证记录
             </div>
@@ -835,12 +845,14 @@ onMounted(() =>
               >
                 <StatusTag
                   :value="
-                    ({
-                      pending: '待验证',
-                      approved: '已通过',
-                      rejected: '已驳回',
-                      invalidated: '已失效',
-                    } as any)[req.state] || req.state
+                    (
+                      {
+                        pending: '待验证',
+                        approved: '已通过',
+                        rejected: '已驳回',
+                        invalidated: '已失效',
+                      } as any
+                    )[req.state] || req.state
                   "
                 />
                 <span class="m-muted tabular">{{
@@ -852,7 +864,12 @@ onMounted(() =>
               </p>
               <div
                 v-if="req.evidence_ids?.length"
-                style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px"
+                style="
+                  display: flex;
+                  flex-wrap: wrap;
+                  gap: 6px;
+                  margin-bottom: 6px;
+                "
               >
                 <button
                   v-for="(fid, idx) in req.evidence_ids"
@@ -875,7 +892,11 @@ onMounted(() =>
           </div>
 
           <!-- Version History -->
-          <div v-if="selected.versions?.length" class="m-card" style="padding: 12px">
+          <div
+            v-if="selected.versions?.length"
+            class="m-card"
+            style="padding: 12px"
+          >
             <div style="font-size: 13px; font-weight: 700; margin-bottom: 8px">
               版本记录
             </div>
@@ -940,16 +961,13 @@ onMounted(() =>
                 style="display: none"
                 @change="run(() => onUploadEvidence($event))"
               />
-              <span>{{ uploading ? "正在上传…" : "+ 拍照或选择文件上传" }}</span>
+              <span>{{
+                uploading ? "正在上传…" : "+ 拍照或选择文件上传"
+              }}</span>
             </label>
             <div
               v-if="evidence.length"
-              style="
-                display: flex;
-                flex-wrap: wrap;
-                gap: 6px;
-                margin-top: 8px;
-              "
+              style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px"
             >
               <span
                 v-for="(item, idx) in evidence"
@@ -1016,7 +1034,11 @@ onMounted(() =>
           </div>
           <div>
             <label class="m-label m-label-req">责任人</label>
-            <PeoplePicker v-model="editForm.owner_ids" multiple title="选择责任人" />
+            <PeoplePicker
+              v-model="editForm.owner_ids"
+              multiple
+              title="选择责任人"
+            />
           </div>
           <div>
             <label class="m-label m-label-req">计划完成时间</label>
@@ -1058,7 +1080,11 @@ onMounted(() =>
       <div class="sheet-wrap">
         <div class="sheet-head">
           <span class="sheet-title">移交派发人</span>
-          <button type="button" class="sheet-close" @click="transferOpen = false">
+          <button
+            type="button"
+            class="sheet-close"
+            @click="transferOpen = false"
+          >
             取消
           </button>
         </div>
@@ -1100,7 +1126,11 @@ onMounted(() =>
       <div class="sheet-wrap">
         <div class="sheet-head">
           <span class="sheet-title">撤回任务</span>
-          <button type="button" class="sheet-close" @click="withdrawOpen = false">
+          <button
+            type="button"
+            class="sheet-close"
+            @click="withdrawOpen = false"
+          >
             取消
           </button>
         </div>

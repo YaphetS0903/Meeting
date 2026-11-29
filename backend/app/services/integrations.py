@@ -11,7 +11,7 @@ from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
 from html import escape, unescape
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import httpx
 from fastapi import HTTPException
@@ -71,14 +71,37 @@ def truncate_escaped_utf8(value, byte_limit):
     return "".join(fragments) + marker
 
 
+def notification_links(url, action):
+    """Both web editions open the same business item; sending stays on the original app."""
+    settings = get_settings()
+    mobile = settings.mobile_public_url.strip().rstrip("/")
+    if not mobile:
+        return '\n\n<a href="' + escape(url, quote=True) + '">' + escape(action) + '</a>'
+    target, desktop = urlsplit(url), urlsplit(settings.public_url)
+    if (target.scheme, target.netloc) != (desktop.scheme, desktop.netloc):
+        raise NotConfigured("消息链接必须指向系统当前访问地址")
+    # Native confirmation remains available only through the original business app.
+    query = parse_qs(target.query, keep_blank_values=True)
+    query.pop("native_confirm", None)
+    mobile_base = urlsplit(mobile)
+    mobile_url = urlunsplit((mobile_base.scheme, mobile_base.netloc, target.path,
+                            urlencode(query, doseq=True), ""))
+    label = "确认派发" if action == "确认派发" else "查看全部提醒任务" if action == "查看全部提醒任务" else "去验证" if action == "去验证" else "查看会议任务单"
+    return (
+        '\n\n<a href="' + escape(url, quote=True) + '">' + escape(label) + '（电脑版）</a>'
+        '\n<a href="' + escape(mobile_url, quote=True) + '">'
+        + escape("查看任务" if action == "确认派发" else label) + '（手机版）</a>'
+    )
+
+
 def wecom_text(title, body, url, *, due_date=None, source_title=None, action="查看任务", details=()):
-    """Native text with a single named link; escape user text independently of markup."""
+    """Native text with named links; escape user text independently of markup."""
     prefix = "【" + truncate_escaped_utf8(title, 180) + "】\n\n"
     footer = "".join("\n" + escape(line) for line in details)
     footer += ("\n计划完成日期：" + due_date.isoformat()) if due_date else ""
     if source_title:
         footer += "\n来源会议：" + truncate_escaped_utf8(source_title, 240)
-    footer += '\n\n<a href="' + escape(url, quote=True) + '">' + escape(action) + '</a>'
+    footer += notification_links(url, action)
     budget = 2048 - len((prefix + footer).encode("utf-8"))
     if budget < 64:
         raise NotConfigured("应用访问地址过长，无法生成完整企业微信消息链接")
@@ -128,16 +151,23 @@ def redis_client():
 
 
 class WeCom:
-    def __init__(self, *, directory=False):
+    def __init__(self, *, directory=False, mobile_login=False):
         self.config = get_settings()
         self.directory = directory
-        self.secret = self.config.wecom_directory_secret if directory else self.config.wecom_secret
+        self.mobile_login = mobile_login
+        if directory and mobile_login:
+            raise NotConfigured("不能混用通讯录与手机登录凭据")
+        self.secret = (
+            self.config.wecom_mobile_secret if mobile_login
+            else self.config.wecom_directory_secret if directory else self.config.wecom_secret
+        )
+        agent_id = self.config.wecom_mobile_agent_id if mobile_login else self.config.wecom_agent_id
         if (
             not self.config.wecom_corp_id
             or not self.secret
-            or (not directory and not self.config.wecom_agent_id)
+            or (not directory and not agent_id)
         ):
-            raise NotConfigured("企业微信通讯录同步凭据未配置" if directory else "企业微信自建应用尚未配置")
+            raise NotConfigured("手机版企业微信登录尚未配置" if mobile_login else "企业微信通讯录同步凭据未配置" if directory else "企业微信自建应用尚未配置")
 
     def token(self):
         cache = redis_client()
@@ -165,6 +195,8 @@ class WeCom:
         return data
 
     def request(self, path, *, params=None, body=None, write=False):
+        if self.mobile_login and (path != "auth/getuserinfo" or body is not None or write):
+            raise NotConfigured("手机版应用凭据仅用于身份登录")
         if self.directory and body is not None:
             raise NotConfigured("通讯录凭据不能调用业务写接口")
         for attempt in range(2):
@@ -197,6 +229,8 @@ class WeCom:
         return data
 
     def signature(self, url: str, *, agent: bool):
+        if self.mobile_login:
+            raise NotConfigured("手机版应用不提供 JS-SDK 接入")
         parsed = urlsplit(url)
         public = urlsplit(self.config.public_url)
         if (
@@ -235,6 +269,8 @@ class WeCom:
         }
 
     def send(self, ids, content, *, card=None):
+        if self.mobile_login:
+            raise NotConfigured("手机版应用不发送消息，通知统一使用原业务应用")
         if self.directory:
             raise NotConfigured("通讯录凭据不能发送业务消息")
         # One stable body per event; provider duplicate protection supplements the local outbox.
@@ -338,7 +374,7 @@ def sync_directory(db):
     }
 
 
-def oauth_destination(value):
+def oauth_destination(value, client="desktop"):
     if len(value) > 1024 or "\\" in value:
         raise HTTPException(422, "登录返回地址无效")
     try:
@@ -350,7 +386,7 @@ def oauth_destination(value):
         or parsed.netloc
         or parsed.fragment
         or not re.fullmatch(
-            r"/(tasks|task-overview|assignments|verifications|meetings(?:/[A-Za-z0-9-]+)?|reports|validation|settings|operation-logs)",
+            r"/(tasks|task-overview|assignments|my-assignments|verifications|history-meetings|meetings(?:/[A-Za-z0-9-]+(?:/native-todos)?)?|reports|validation|settings(?:/(?:employees|roles|notifications|monitoring|integrations|sync))?|operation-logs|me|change-password)",
             parsed.path,
         )
     ):
@@ -358,14 +394,24 @@ def oauth_destination(value):
     key = {"/tasks": "id", "/verifications": "request"}.get(parsed.path)
     values = parse_qs(parsed.query)
     identifier = values.get(key, []) if key else []
+    if parsed.path == "/tasks" and values.get("reminder_day"):
+        days = values["reminder_day"]
+        from datetime import date
+
+        try:
+            if len(days) != 1 or date.fromisoformat(days[0]).isoformat() != days[0]:
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(422, "提醒日期无效") from exc
+        return parsed.path + "?" + urlencode({"reminder_day": days[0]})
     if identifier:
         if len(identifier) != 1 or not re.fullmatch(r"[A-Za-z0-9-]{1,100}", identifier[0]):
             raise HTTPException(422, "登录目标编号无效")
         query = {key: identifier[0]}
-        if parsed.path == "/tasks" and values.get("native_confirm") == ["1"]:
+        if client == "desktop" and parsed.path == "/tasks" and values.get("native_confirm") == ["1"]:
             query["native_confirm"] = "1"
         return parsed.path + "?" + urlencode(query)
-    if parsed.path in {"/meetings", "/meetings/new"} and values.get("series"):
+    if parsed.path in {"/meetings", "/meetings/new", "/history-meetings"} and values.get("series"):
         series = values["series"]
         if len(series) != 1 or not re.fullmatch(r"(?:series:)?[A-Za-z0-9-]{1,100}", series[0]):
             raise HTTPException(422, "登录目标会议系列无效")
@@ -377,21 +423,40 @@ def oauth_cookie_name(state):
     return "wecom_oauth_" + hashlib.sha256(state.encode()).hexdigest()[:24]
 
 
-def oauth_url(return_to="/tasks", mode="oauth"):
+def oauth_base_url(client: str = "desktop") -> str:
     settings = get_settings()
-    return_to = oauth_destination(return_to)
-    WeCom()
+    if client not in {"desktop", "mobile"}:
+        raise HTTPException(422, "不支持的客户端类型")
+    base = settings.mobile_public_url if client == "mobile" else settings.public_url
+    parsed = urlsplit(base.strip())
+    if (parsed.scheme not in {"http", "https"} or not parsed.netloc
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or parsed.path not in {"", "/"}):
+        raise NotConfigured("手机版访问地址尚未正确配置" if client == "mobile" else "系统访问地址尚未正确配置")
+    return base.strip().rstrip("/")
+
+
+def oauth_url(return_to="/tasks", mode="oauth", client="desktop"):
+    settings = get_settings()
+    return_to = oauth_destination(return_to, client)
+    WeCom(mobile_login=True) if client == "mobile" else WeCom()
     if mode not in {"oauth", "qr"}:
         raise HTTPException(422, "不支持的企业微信登录方式")
+    if client not in {"desktop", "mobile"}:
+        raise HTTPException(422, "不支持的客户端类型")
+    if client == "mobile" and mode != "oauth":
+        raise HTTPException(422, "手机版应用仅用于企业微信内自动登录")
+    base_url = oauth_base_url(client)
+    agent_id = settings.wecom_mobile_agent_id if client == "mobile" else settings.wecom_agent_id
     token = secrets.token_urlsafe(32)
-    redis_client().setex("oauth:" + token, 600, json.dumps({"return_to": return_to}))
+    redis_client().setex("oauth:" + token, 600, json.dumps({"return_to": return_to, "client": client}))
     if mode == "qr":
         return "https://login.work.weixin.qq.com/wwlogin/sso/login?" + urlencode(
             {
                 "login_type": "CorpApp",
                 "appid": settings.wecom_corp_id,
                 "agentid": settings.wecom_agent_id,
-                "redirect_uri": settings.public_url.rstrip("/") + "/tasks",
+                "redirect_uri": base_url + "/tasks",
                 "state": token,
                 "lang": "zh",
             }
@@ -401,9 +466,10 @@ def oauth_url(return_to="/tasks", mode="oauth"):
         + urlencode(
             {
                 "appid": settings.wecom_corp_id,
-                "redirect_uri": settings.public_url.rstrip("/") + "/tasks",
+                "redirect_uri": base_url + "/tasks",
                 "response_type": "code",
                 "scope": "snsapi_base",
+                "agentid": agent_id,
                 "state": token,
             }
         )
@@ -412,7 +478,7 @@ def oauth_url(return_to="/tasks", mode="oauth"):
     return url, token
 
 
-def oauth_user(db, code, state, cookie):
+def oauth_user(db, code, state, cookie, client=None):
     if len(state) > 128:
         raise HTTPException(401, "登录链接已失效")
     if not cookie:
@@ -424,13 +490,17 @@ def oauth_user(db, code, state, cookie):
         raise HTTPException(401, "登录链接已失效")
     try:
         value = json.loads(stored)
+        login_client = value.get("client", "desktop") if isinstance(value, dict) else "desktop"
+        if login_client not in {"desktop", "mobile"} or (client is not None and client != login_client):
+            raise HTTPException(401, "登录应用不匹配，请从对应应用重新进入")
         return_to = (
-            oauth_destination(value.get("return_to", "/tasks")) if isinstance(value, dict) else "/tasks"
+            oauth_destination(value.get("return_to", "/tasks"), login_client) if isinstance(value, dict) else "/tasks"
         )
     except (ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(401, "登录状态无效，请重新登录") from exc
-    result = WeCom().get("auth/getuserinfo", code=code)
-    member_id = result.get("userid")
+    provider = WeCom(mobile_login=True) if login_client == "mobile" else WeCom()
+    result = provider.get("auth/getuserinfo", code=code)
+    member_id = result.get("userid") or result.get("UserId")
     if not isinstance(member_id, str) or not member_id.strip():
         raise HTTPException(403, "请使用本企业成员的企业微信扫码登录")
     user = db.scalar(select(User).where(User.wecom_id == member_id, User.active.is_(True)))
@@ -634,10 +704,18 @@ def send_wecom(db, event):
     if task and p.get("content") and p["content"] != task.content:
         body += "\n\n说明：" + p["content"]
     button = "确认派发" if p.get("native_confirmation") else "去验证" if p.get("request_id") or "verification_request_ids" in p else "查看原因" if title == "任务验证未通过" else "查看会议" if p.get("meeting_edit_request_id") else "查看任务"
+    details = []
+    if task and not task.source_meeting_id and task.issuer_id:
+        issuer = db.get(User, task.issuer_id)
+        if issuer:
+            details.append("派发人：" + card_text(issuer.name, 90))
+    if p.get("native_confirmation"):
+        details.append("请在电脑版应用确认派发；手机版仅查看系统任务。")
     content = wecom_text(title, body, url, due_date=task.due_date if task else None,
-                         source_title=source_title if task and task.source_meeting_id else None, action=button)
+                         source_title=source_title if task and task.source_meeting_id else None,
+                         action=button, details=details)
     # Preserve the pre-existing direct-assignment / native-todo confirmation cards.
-    if task and task.source_meeting_id is None and task.issuer_id:
+    if task and task.source_meeting_id is None and task.issuer_id and not get_settings().mobile_public_url.strip():
         lines = [card_text(task.content, 180),
                  "计划完成日期：" + (task.due_date.isoformat() if task.due_date else "未设置")]
         issuer = db.get(User, task.issuer_id) if task.issuer_id else None

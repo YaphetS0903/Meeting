@@ -12,7 +12,6 @@ import {
   fetchAuthBlob,
   kinds,
   localDate,
-  person,
   previewFile,
   query,
   rate,
@@ -24,13 +23,11 @@ import {
 import { chineseError } from "../api/errorMessages";
 import {
   attendeeRecipientIds,
-  confirmAssignedTodo,
   normalizeMailbox,
   syncAttendeeRecipients,
 } from "../api/nativeAssignment";
 import { sortReviewsByResult } from "../api/reportDepartments";
 import { beijingTime } from "../api/time";
-import { insideWeCom } from "../api/wecom";
 import PdfViewer from "../components/PdfViewer.vue";
 import PeoplePicker from "../components/PeoplePicker.vue";
 import StatusTag from "../components/StatusTag.vue";
@@ -44,6 +41,7 @@ const seriesParam = computed(() =>
 );
 
 const loading = ref(false);
+const loadError = ref("");
 const saving = ref(false);
 const publishing = ref(false);
 const meeting = ref<any>(null);
@@ -82,18 +80,12 @@ const previewLoading = ref(false);
 const previewError = ref("");
 const notifyEnabled = ref(true);
 const ccEmailInput = ref("");
-const publishWecomTodo = ref(true);
 const previousAttendees = ref<string[]>([]);
 
 // Standalone published PDF viewer
 const pdfPopupOpen = ref(false);
 const publishedPdfBlob = ref<Blob | null>(null);
 const publishedPdfLoading = ref(false);
-
-// Post-publish WeCom native todo confirmation sheet
-const nativeTodoSheet = ref(false);
-const nativeTodoTasks = ref<any[]>([]);
-const nativeTodoStatus = ref<Record<string, string>>({});
 
 const editable = computed(() => {
   if (selectedVersion.value) return false;
@@ -115,14 +107,59 @@ const allDepartments = computed(() =>
 );
 
 const viewData = computed(() => {
-  if (selectedVersion.value && meeting.value?.versions?.length) {
-    const v = meeting.value.versions.find(
-      (x: any) => x.version === selectedVersion.value,
-    );
-    if (v?.snapshot) return v.snapshot;
+  const version =
+    selectedVersion.value ||
+    (!editable.value && meeting.value?.published_version);
+  if (version) {
+    const snapshot = meeting.value?.versions?.find(
+      (entry: any) => entry.number === version,
+    )?.snapshot;
+    if (!snapshot) return null;
+    return version === meeting.value.published_version
+      ? { ...snapshot, title: meeting.value.title || snapshot.title }
+      : snapshot;
   }
   return draft.value;
 });
+
+const assessment = computed(
+  () =>
+    meeting.value?.assessments?.[
+      String(selectedVersion.value || meeting.value?.published_version)
+    ],
+);
+
+const publishedNames = computed(() => {
+  const names = new Map<string, string>();
+  const data = viewData.value;
+  if (!data) return names;
+  const add = (id: string, name: string) => {
+    if (id && name) names.set(id, name);
+  };
+  add(data.host_id, data.host_name);
+  add(data.recorder_id, data.recorder_name);
+  (data.attendee_ids || []).forEach((id: string, index: number) =>
+    add(id, data.attendee_names?.[index]),
+  );
+  (data.online_attendee_ids || []).forEach((id: string, index: number) =>
+    add(id, data.online_attendee_names?.[index]),
+  );
+  for (const item of data.items || []) {
+    (item.owner_ids || []).forEach((id: string, index: number) =>
+      add(id, item.owner_names?.[index]),
+    );
+    add(item.verifier_id, item.verifier_name);
+  }
+  return names;
+});
+
+function person(id: string) {
+  return (
+    allUsers.value.find((user: any) => user.id === id)?.name ||
+    publishedNames.value.get(id) ||
+    "未选择"
+  );
+}
 
 const reviewItems = computed(() =>
   (viewData.value?.items || []).filter((it: any) => it.section === "review"),
@@ -133,8 +170,9 @@ const filteredReviewItems = computed(() => {
   return reviewItems.value.filter((it: any) => {
     const owners = (it.owner_ids || []).map(person).join("、");
     return (
-      String(it.content || "").toLowerCase().includes(q) ||
-      owners.toLowerCase().includes(q)
+      String(it.content || "")
+        .toLowerCase()
+        .includes(q) || owners.toLowerCase().includes(q)
     );
   });
 });
@@ -249,7 +287,12 @@ async function loadPeopleOptions() {
 
 async function loadMeeting() {
   loading.value = true;
+  loadError.value = "";
   selectedVersion.value = null;
+  meeting.value = null;
+  draft.value = null;
+  meetingUsers.value = [];
+  meetingDepartments.value = [];
   dirty.value = false;
   try {
     if (isNewRoute.value) {
@@ -262,10 +305,19 @@ async function loadMeeting() {
       return;
     }
     const res = await api("/meetings/" + route.params.id);
+    const published = res.versions?.find(
+      (version: any) => version.number === res.published_version,
+    )?.snapshot;
+    const source =
+      res.has_draft && res.can_edit
+        ? res.draft
+        : res.published_version
+          ? published
+          : res.draft;
+    if (!source || !Array.isArray(source.items))
+      throw new Error("会议内容未完整返回，请重新加载，不能作为空白会议显示");
     meeting.value = res;
-    draft.value = JSON.parse(
-      JSON.stringify(res.draft || res.published_snapshot || emptyDraft()),
-    );
+    draft.value = JSON.parse(JSON.stringify(source));
     if (!draft.value.online_attendee_ids) draft.value.online_attendee_ids = [];
     if (!draft.value.cc_emails) draft.value.cc_emails = [];
     if (!draft.value.recipient_ids) draft.value.recipient_ids = [];
@@ -277,6 +329,10 @@ async function loadMeeting() {
     if (reviewItems.value.length && activeTab.value === "info") {
       activeTab.value = res.has_draft ? "review" : "info";
     }
+  } catch (error: any) {
+    loadError.value = chineseError(error, "会议内容加载失败，请重试");
+    meeting.value = null;
+    draft.value = null;
   } finally {
     loading.value = false;
   }
@@ -412,7 +468,10 @@ function confirmPostpone() {
     showToast("延期日期必须晚于原计划完成时间");
     return;
   }
-  if (draft.value?.meeting_date && postponeDate.value < draft.value.meeting_date) {
+  if (
+    draft.value?.meeting_date &&
+    postponeDate.value < draft.value.meeting_date
+  ) {
     showToast("延期日期不能早于本次会议日期");
     return;
   }
@@ -445,7 +504,8 @@ function carryUnfinished(reviewItem: any) {
     postponed_due_date: null,
     status: "未到期",
     owner_results: {},
-    verifier_id: reviewItem.verifier_id || draft.value?.host_id || state.me?.id || null,
+    verifier_id:
+      reviewItem.verifier_id || draft.value?.host_id || state.me?.id || null,
     deliverable: reviewItem.deliverable || "",
     notes: reviewItem.notes || "",
     exclusion_reason: "",
@@ -475,7 +535,11 @@ function sortReviewList() {
   showSuccessToast("已按完成结果排序");
 }
 
-function moveSectionItem(section: "review" | "new", itemId: string, delta: number) {
+function moveSectionItem(
+  section: "review" | "new",
+  itemId: string,
+  delta: number,
+) {
   if (!draft.value) return;
   const sectionList = draft.value.items.filter(
     (x: any) => x.section === section,
@@ -682,25 +746,9 @@ async function confirmPublish() {
         : "会议已发布（未发送通知）",
     );
     await loadMeeting();
-    if (
-      publishWecomTodo.value &&
-      !draft.value?.history_backfill &&
-      meeting.value?.tasks?.length
-    ) {
-      nativeTodoTasks.value = meeting.value.tasks.filter(
-        (t: any) => !t.closed_at && !t.withdrawn_at,
-      );
-      if (nativeTodoTasks.value.length) nativeTodoSheet.value = true;
-    }
   } finally {
     publishing.value = false;
   }
-}
-
-async function confirmOneNativeTodo(task: any) {
-  nativeTodoStatus.value[task.id] = "确认中…";
-  const res = await confirmAssignedTodo({ id: task.id, version: task.version });
-  nativeTodoStatus.value[task.id] = res.message;
 }
 
 // Attachments & published PDF
@@ -750,7 +798,11 @@ const menuActions = computed(() => {
   if (m.published_version && !m.has_draft && m.can_edit)
     list.push({ name: "创建修订版本", key: "revision" });
   if (m.published_version && m.has_draft && m.can_edit)
-    list.push({ name: "取消当前修订", key: "cancel_revision", color: "#a16207" });
+    list.push({
+      name: "取消当前修订",
+      key: "cancel_revision",
+      color: "#a16207",
+    });
   if (m.published_version && m.can_continue)
     list.push({ name: "接续新建下期会议", key: "continue" });
   if (m.published_version && !m.can_continue && !m.can_edit)
@@ -807,7 +859,10 @@ async function onSelectMenu(action: any) {
 
 function goBack() {
   if (seriesParam.value)
-    void router.push({ path: "/meetings", query: { series: seriesParam.value } });
+    void router.push({
+      path: "/meetings",
+      query: { series: seriesParam.value },
+    });
   else void router.back();
 }
 
@@ -835,11 +890,16 @@ onMounted(() => run(loadMeeting));
         </button>
         <div style="text-align: center; min-width: 0; flex: 1">
           <div class="m-header-title" style="font-size: 15px">
-            {{ viewData?.title || "新建会议" }}
+            {{ viewData?.title || (isNewRoute ? "新建会议" : "会议纪要") }}
           </div>
           <div class="m-muted" style="font-size: 11px">
             <template v-if="selectedVersion">
-              历史版本 V{{ selectedVersion }}（只读）
+              {{
+                selectedVersion === meeting?.published_version
+                  ? "已发布"
+                  : "历史版本"
+              }}
+              V{{ selectedVersion }}（只读）
             </template>
             <template v-else-if="editable">
               {{ meeting?.published_version ? "修订草稿" : "草稿" }}
@@ -899,9 +959,22 @@ onMounted(() => run(loadMeeting));
       <van-loading size="22">正在读取会议内容…</van-loading>
     </div>
 
+    <section v-else-if="loadError" class="m-section">
+      <div class="m-alert m-alert-error">{{ loadError }}</div>
+      <button
+        type="button"
+        class="m-btn m-btn-primary"
+        @click="run(loadMeeting)"
+      >
+        重新加载会议
+      </button>
+    </section>
+
     <section v-else-if="viewData" class="m-section">
       <div v-if="selectedVersion" class="m-alert m-alert-warning">
-        当前正在查看历史版本 V{{ selectedVersion }}（只读）。
+        当前正在查看{{
+          selectedVersion === meeting?.published_version ? "已发布" : "历史"
+        }}版本 V{{ selectedVersion }}（只读）。
         <button
           type="button"
           class="m-btn m-btn-sm"
@@ -914,7 +987,10 @@ onMounted(() => run(loadMeeting));
 
       <!-- TAB 1: Basic Info & Decisions -->
       <template v-if="activeTab === 'info'">
-        <div class="m-card" style="display: flex; flex-direction: column; gap: 12px">
+        <div
+          class="m-card"
+          style="display: flex; flex-direction: column; gap: 12px"
+        >
           <div style="font-size: 14px; font-weight: 700">会议基本信息</div>
 
           <div>
@@ -998,11 +1074,7 @@ onMounted(() => run(loadMeeting));
               "
             >
               <option value="">请选择所属部门</option>
-              <option
-                v-for="d in allDepartments"
-                :key="d.id"
-                :value="d.id"
-              >
+              <option v-for="d in allDepartments" :key="d.id" :value="d.id">
                 {{ departmentPath(d.id, allDepartments) }}
               </option>
             </select>
@@ -1033,13 +1105,20 @@ onMounted(() => run(loadMeeting));
                 title="选择编制人"
                 @change="markDirty"
               />
-              <div v-else>{{ viewData.recorder_id ? person(viewData.recorder_id) : "—" }}</div>
+              <div v-else>
+                {{ viewData.recorder_id ? person(viewData.recorder_id) : "—" }}
+              </div>
             </div>
           </div>
 
           <label
             v-if="editable && !meeting?.published_version"
-            style="display: flex; align-items: center; gap: 8px; font-size: 13px"
+            style="
+              display: flex;
+              align-items: center;
+              gap: 8px;
+              font-size: 13px;
+            "
           >
             <input
               v-model="draft.history_backfill"
@@ -1050,7 +1129,10 @@ onMounted(() => run(loadMeeting));
           </label>
         </div>
 
-        <div class="m-card" style="display: flex; flex-direction: column; gap: 10px">
+        <div
+          class="m-card"
+          style="display: flex; flex-direction: column; gap: 10px"
+        >
           <div style="font-size: 14px; font-weight: 700">
             参会人员（共 {{ attendeeCount }} 人，自动计入主持人）
           </div>
@@ -1079,7 +1161,10 @@ onMounted(() => run(loadMeeting));
               @update:model-value="updateAttendees('online', $event)"
             />
             <div v-else class="m-work-text">
-              {{ (viewData.online_attendee_ids || []).map(person).join("、") || "无" }}
+              {{
+                (viewData.online_attendee_ids || []).map(person).join("、") ||
+                "无"
+              }}
             </div>
           </div>
           <div>
@@ -1096,7 +1181,10 @@ onMounted(() => run(loadMeeting));
           </div>
         </div>
 
-        <div class="m-card" style="display: flex; flex-direction: column; gap: 8px">
+        <div
+          class="m-card"
+          style="display: flex; flex-direction: column; gap: 8px"
+        >
           <div style="font-size: 14px; font-weight: 700">本次会议议定事项</div>
           <textarea
             v-if="editable"
@@ -1154,7 +1242,16 @@ onMounted(() => run(loadMeeting));
                   :disabled="Number(idx) === 0"
                   @click="moveSectionItem('review', item.id, -1)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="18 15 12 9 6 15" />
                   </svg>
                 </button>
@@ -1165,7 +1262,16 @@ onMounted(() => run(loadMeeting));
                   :disabled="Number(idx) === filteredReviewItems.length - 1"
                   @click="moveSectionItem('review', item.id, 1)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="6 9 12 15 18 9" />
                   </svg>
                 </button>
@@ -1173,7 +1279,11 @@ onMounted(() => run(loadMeeting));
             </div>
 
             <div class="r-meta">
-              <span>责任人：{{ (item.owner_ids || []).map(person).join("、") || "—" }}</span>
+              <span
+                >责任人：{{
+                  (item.owner_ids || []).map(person).join("、") || "—"
+                }}</span
+              >
               <div class="tabular" style="text-align: right; flex-shrink: 0">
                 <template v-if="item.postponed_due_date">
                   <div style="text-decoration: line-through; color: #a1a1aa">
@@ -1263,7 +1373,11 @@ onMounted(() => run(loadMeeting));
       <template v-else-if="activeTab === 'current'">
         <div
           v-if="editable"
-          style="display: flex; justify-content: space-between; align-items: center"
+          style="
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+          "
         >
           <span class="m-muted">共 {{ currentItems.length }} 项本次安排</span>
           <button
@@ -1300,7 +1414,16 @@ onMounted(() => run(loadMeeting));
                   :disabled="Number(idx) === 0"
                   @click="moveSectionItem('new', item.id, -1)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="18 15 12 9 6 15" />
                   </svg>
                 </button>
@@ -1311,17 +1434,41 @@ onMounted(() => run(loadMeeting));
                   :disabled="Number(idx) === carryCurrentItems.length - 1"
                   @click="moveSectionItem('new', item.id, 1)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="6 9 12 15 18 9" />
                   </svg>
                 </button>
               </div>
             </div>
             <div class="c-fields">
-              <div><span class="m-muted">责任人：</span>{{ (item.owner_ids || []).map(person).join("、") || "未选" }}</div>
-              <div class="tabular"><span class="m-muted">截止：</span>{{ item.due_date || "未设" }}</div>
-              <div><span class="m-muted">验证人：</span>{{ (item.verifier_id || viewData.host_id) ? person(item.verifier_id || viewData.host_id) : "未选" }}</div>
-              <div><span class="m-muted">输出物：</span>{{ item.deliverable || "—" }}</div>
+              <div>
+                <span class="m-muted">责任人：</span
+                >{{ (item.owner_ids || []).map(person).join("、") || "未选" }}
+              </div>
+              <div class="tabular">
+                <span class="m-muted">截止：</span>{{ item.due_date || "未设" }}
+              </div>
+              <div>
+                <span class="m-muted">验证人：</span
+                >{{
+                  item.verifier_id || viewData.host_id
+                    ? person(item.verifier_id || viewData.host_id)
+                    : "未选"
+                }}
+              </div>
+              <div>
+                <span class="m-muted">输出物：</span
+                >{{ item.deliverable || "—" }}
+              </div>
               <div v-if="item.notes" style="grid-column: 1 / -1">
                 <span class="m-muted">备注：</span>{{ item.notes }}
               </div>
@@ -1372,7 +1519,16 @@ onMounted(() => run(loadMeeting));
                   :disabled="Number(idx) === 0"
                   @click="moveSectionItem('new', item.id, -1)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="18 15 12 9 6 15" />
                   </svg>
                 </button>
@@ -1383,17 +1539,41 @@ onMounted(() => run(loadMeeting));
                   :disabled="Number(idx) === newCurrentItems.length - 1"
                   @click="moveSectionItem('new', item.id, 1)"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
                     <polyline points="6 9 12 15 18 9" />
                   </svg>
                 </button>
               </div>
             </div>
             <div class="c-fields">
-              <div><span class="m-muted">责任人：</span>{{ (item.owner_ids || []).map(person).join("、") || "未选" }}</div>
-              <div class="tabular"><span class="m-muted">截止：</span>{{ item.due_date || "未设" }}</div>
-              <div><span class="m-muted">验证人：</span>{{ (item.verifier_id || viewData.host_id) ? person(item.verifier_id || viewData.host_id) : "未选" }}</div>
-              <div><span class="m-muted">输出物：</span>{{ item.deliverable || "—" }}</div>
+              <div>
+                <span class="m-muted">责任人：</span
+                >{{ (item.owner_ids || []).map(person).join("、") || "未选" }}
+              </div>
+              <div class="tabular">
+                <span class="m-muted">截止：</span>{{ item.due_date || "未设" }}
+              </div>
+              <div>
+                <span class="m-muted">验证人：</span
+                >{{
+                  item.verifier_id || viewData.host_id
+                    ? person(item.verifier_id || viewData.host_id)
+                    : "未选"
+                }}
+              </div>
+              <div>
+                <span class="m-muted">输出物：</span
+                >{{ item.deliverable || "—" }}
+              </div>
               <div v-if="item.notes" style="grid-column: 1 / -1">
                 <span class="m-muted">备注：</span>{{ item.notes }}
               </div>
@@ -1466,7 +1646,10 @@ onMounted(() => run(loadMeeting));
           </div>
         </div>
 
-        <div class="m-card" style="display: flex; flex-direction: column; gap: 10px">
+        <div
+          class="m-card"
+          style="display: flex; flex-direction: column; gap: 10px"
+        >
           <div
             style="
               display: flex;
@@ -1475,7 +1658,10 @@ onMounted(() => run(loadMeeting));
             "
           >
             <span style="font-size: 14px; font-weight: 700">会议附件</span>
-            <label v-if="editable && meeting?.id" class="m-btn m-btn-sm m-btn-soft">
+            <label
+              v-if="editable && meeting?.id"
+              class="m-btn m-btn-sm m-btn-soft"
+            >
               <input
                 type="file"
                 style="display: none"
@@ -1484,13 +1670,22 @@ onMounted(() => run(loadMeeting));
               + 上传/拍照
             </label>
           </div>
-          <div v-if="meeting?.attachments?.length" style="display: flex; flex-direction: column; gap: 8px">
+          <div
+            v-if="meeting?.attachments?.length"
+            style="display: flex; flex-direction: column; gap: 8px"
+          >
             <div
               v-for="att in meeting.attachments"
               :key="att.id"
               class="att-row"
             >
-              <span style="font-size: 13px; overflow: hidden; text-overflow: ellipsis">
+              <span
+                style="
+                  font-size: 13px;
+                  overflow: hidden;
+                  text-overflow: ellipsis;
+                "
+              >
                 {{ att.filename || "会议附件" }}
               </span>
               <button
@@ -1510,15 +1705,15 @@ onMounted(() => run(loadMeeting));
         </div>
 
         <div
-          v-if="meeting?.assessment_summary"
+          v-if="assessment"
           class="m-card"
           style="display: flex; flex-direction: column; gap: 6px"
         >
           <div style="font-size: 14px; font-weight: 700">考核达成汇总</div>
           <div class="m-muted">
-            回顾 {{ meeting.assessment_summary.total_items ?? 0 }} 项 · 达成率
+            回顾 {{ assessment.items ?? 0 }} 项 · 达成率
             <strong style="color: var(--m-ink)">
-              {{ rate(meeting.assessment_summary.achievement_rate) }}
+              {{ rate(assessment.rate) }}
             </strong>
           </div>
         </div>
@@ -1573,14 +1768,6 @@ onMounted(() => run(loadMeeting));
     <!-- Sticky Bottom Action Bar for Published Meeting (Screen 07 -> 26) -->
     <div v-else-if="meeting?.published_version" class="m-sticky-footer">
       <button
-        type="button"
-        class="m-btn"
-        style="flex: 1"
-        @click="router.push(`/meetings/${meeting.id}/native-todos`)"
-      >
-        派发企微待办
-      </button>
-      <button
         v-if="meeting.can_continue"
         type="button"
         class="m-btn m-btn-primary"
@@ -1602,7 +1789,9 @@ onMounted(() => run(loadMeeting));
       <div v-if="draft" class="sheet-wrap">
         <div class="sheet-head">
           <span class="sheet-title">新建会议</span>
-          <button type="button" class="sheet-close" @click="goBack">取消</button>
+          <button type="button" class="sheet-close" @click="goBack">
+            取消
+          </button>
         </div>
         <div class="sheet-body">
           <div class="m-alert m-alert-info">
@@ -1644,7 +1833,11 @@ onMounted(() => run(loadMeeting));
             </div>
             <div>
               <label class="m-label">会议地点（选填）</label>
-              <input v-model="draft.location" class="m-input" placeholder="会议室" />
+              <input
+                v-model="draft.location"
+                class="m-input"
+                placeholder="会议室"
+              />
             </div>
           </div>
           <div v-if="draft.kind === 'department'">
@@ -1697,7 +1890,14 @@ onMounted(() => run(loadMeeting));
               @update:model-value="updateAttendees('online', $event)"
             />
           </div>
-          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px">
+          <label
+            style="
+              display: flex;
+              align-items: center;
+              gap: 8px;
+              font-size: 13px;
+            "
+          >
             <input v-model="draft.history_backfill" type="checkbox" />
             <span>补录历史会议（不生成待办、不发送通知）</span>
           </label>
@@ -1844,7 +2044,9 @@ onMounted(() => run(loadMeeting));
         </div>
         <div class="sheet-body">
           <div class="m-muted">
-            原计划完成时间：{{ postponeItem?.due_date || "未设" }}；延期日期须晚于原日期且不早于会议日期。
+            原计划完成时间：{{
+              postponeItem?.due_date || "未设"
+            }}；延期日期须晚于原日期且不早于会议日期。
           </div>
           <input v-model="postponeDate" type="date" class="m-input" />
         </div>
@@ -1891,7 +2093,9 @@ onMounted(() => run(loadMeeting));
               <button
                 type="button"
                 class="st-pill"
-                :class="{ 'selected st-已完成': ownerResultsMap[oid] === '已完成' }"
+                :class="{
+                  'selected st-已完成': ownerResultsMap[oid] === '已完成',
+                }"
                 @click="ownerResultsMap[oid] = '已完成'"
               >
                 已完成
@@ -1899,7 +2103,9 @@ onMounted(() => run(loadMeeting));
               <button
                 type="button"
                 class="st-pill"
-                :class="{ 'selected st-未完成': ownerResultsMap[oid] === '未完成' }"
+                :class="{
+                  'selected st-未完成': ownerResultsMap[oid] === '未完成',
+                }"
                 @click="ownerResultsMap[oid] = '未完成'"
               >
                 未完成
@@ -2005,7 +2211,9 @@ onMounted(() => run(loadMeeting));
               <div class="m-muted" style="margin-bottom: 4px">
                 匹配邮件收件人（{{ recipientEmailSummary.emails.length }}）
               </div>
-              <div style="font-size: 12px; word-break: break-all; line-height: 1.6">
+              <div
+                style="font-size: 12px; word-break: break-all; line-height: 1.6"
+              >
                 {{ recipientEmailSummary.emails.join("；") || "无有效邮箱" }}
               </div>
               <div
@@ -2038,7 +2246,12 @@ onMounted(() => run(loadMeeting));
               </div>
               <div
                 v-if="draft.cc_emails?.length"
-                style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px"
+                style="
+                  display: flex;
+                  flex-wrap: wrap;
+                  gap: 6px;
+                  margin-top: 6px;
+                "
               >
                 <span
                   v-for="(mail, idx) in draft.cc_emails"
@@ -2048,7 +2261,11 @@ onMounted(() => run(loadMeeting));
                   {{ mail }}
                   <button
                     type="button"
-                    style="border: none; background: transparent; margin-left: 4px"
+                    style="
+                      border: none;
+                      background: transparent;
+                      margin-left: 4px;
+                    "
                     @click="
                       draft.cc_emails.splice(idx, 1);
                       markDirty();
@@ -2061,13 +2278,9 @@ onMounted(() => run(loadMeeting));
             </div>
           </template>
 
-          <label
-            v-if="!draft.history_backfill"
-            style="display: flex; align-items: center; gap: 8px; font-size: 13px"
-          >
-            <input v-model="publishWecomTodo" type="checkbox" />
-            <span>发布后在企业微信内派发原生待办</span>
-          </label>
+          <p v-if="!draft.history_backfill" class="m-muted">
+            所有企微提醒由电脑版应用发送；手机版仅使用企微身份登录。
+          </p>
         </div>
 
         <div class="sheet-foot">
@@ -2115,62 +2328,6 @@ onMounted(() => run(loadMeeting));
       </div>
     </van-popup>
 
-    <!-- Post-publish WeCom Native Todo Sheet -->
-    <van-popup
-      v-model:show="nativeTodoSheet"
-      position="bottom"
-      round
-      :style="{ maxHeight: '78vh', display: 'flex', flexDirection: 'column' }"
-    >
-      <div class="sheet-wrap">
-        <div class="sheet-head">
-          <span class="sheet-title">派发企业微信原生待办</span>
-          <button
-            type="button"
-            class="sheet-close"
-            @click="nativeTodoSheet = false"
-          >
-            完成
-          </button>
-        </div>
-        <div class="sheet-body">
-          <div v-if="!insideWeCom()" class="m-alert m-alert-warning">
-            当前不在企业微信客户端内。会议已正式发布，您可稍后在手机企业微信中打开本会议继续确认派发原生待办。
-          </div>
-          <div
-            v-for="t in nativeTodoTasks"
-            :key="t.id"
-            class="m-card"
-            style="padding: 10px"
-          >
-            <div style="font-size: 13px; font-weight: 600; margin-bottom: 4px">
-              {{ t.content }}
-            </div>
-            <div
-              style="
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                gap: 8px;
-              "
-            >
-              <span class="m-muted">
-                {{ nativeTodoStatus[t.id] || `截止 ${t.due_date || "未设"}` }}
-              </span>
-              <button
-                v-if="insideWeCom()"
-                type="button"
-                class="m-btn m-btn-sm m-btn-primary"
-                @click="run(() => confirmOneNativeTodo(t))"
-              >
-                确认派发
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </van-popup>
-
     <van-action-sheet
       v-model:show="actionSheetOpen"
       :actions="menuActions"
@@ -2204,16 +2361,16 @@ onMounted(() => run(loadMeeting));
           </button>
           <button
             v-for="v in meeting?.versions || []"
-            :key="v.version"
+            :key="v.number"
             type="button"
             class="m-btn"
-            :class="selectedVersion === v.version ? 'm-btn-soft' : ''"
+            :class="selectedVersion === v.number ? 'm-btn-soft' : ''"
             @click="
-              selectedVersion = v.version;
+              selectedVersion = v.number;
               versionSheetOpen = false;
             "
           >
-            V{{ v.version }} · {{ beijingTime(v.published_at) }}
+            V{{ v.number }} · {{ beijingTime(v.created_at) }}
           </button>
         </div>
       </div>
@@ -2313,7 +2470,9 @@ onMounted(() => run(loadMeeting));
   justify-content: center;
   padding: 0;
   cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
 }
 .move-seg + .move-seg {
   border-left: 1px solid var(--m-line);

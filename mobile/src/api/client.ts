@@ -10,6 +10,7 @@ export const state = reactive({
   me: null as any,
   directory: { users: [], departments: [], series: [] } as any,
   pendingVerifications: 0,
+  desktopUrl: "",
 });
 
 export const statuses = ["已完成", "未完成", "未到期", "不统计", "关闭"];
@@ -204,7 +205,9 @@ export async function loadSession() {
 
 export async function fetchAuthBlob(path: string): Promise<Blob> {
   const res = await request(path, {
-    headers: { Authorization: `Bearer ${sessionStorage.getItem("token") || ""}` },
+    headers: {
+      Authorization: `Bearer ${sessionStorage.getItem("token") || ""}`,
+    },
   });
   if (!res.ok) throw await responseError(res, "文件读取失败", path, "GET");
   return res.blob();

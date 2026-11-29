@@ -20,8 +20,8 @@ const loginError = ref("");
 const wecom = ref(false);
 const wecomQr = ref(false);
 
-const autoLoginKey = "wecom:auto-login-until";
-const logoutKey = "wecom:manual-logout";
+const autoLoginKey = "wecom:mobile:auto-login-until";
+const logoutKey = "wecom:mobile:manual-logout";
 
 function mayAutoLogin() {
   try {
@@ -95,6 +95,7 @@ onMounted(async () => {
       const r = await api("/auth/wecom/exchange", "POST", {
         code: params.get("code"),
         state: params.get("state"),
+        client: "mobile",
       });
       sessionStorage.setItem("token", r.access_token);
       await router.replace(r.return_to || "/meetings");
@@ -117,12 +118,13 @@ onMounted(async () => {
       loginError.value = chineseError(error, "登录状态已失效，请重新登录");
     }
   }
-  const options = await api("/auth/options").catch(() => ({
+  const options = await api("/auth/options?client=mobile").catch(() => ({
     wecom: false,
     wecom_qr: false,
   }));
   wecom.value = !!options.wecom;
   wecomQr.value = !!options.wecom_qr;
+  state.desktopUrl = options.desktop_url || "";
   if (
     !state.me &&
     !sessionStorage.getItem("token") &&
@@ -236,14 +238,22 @@ onMounted(async () => {
               stroke-linecap="round"
               stroke-linejoin="round"
             >
-              <path d="M17.94 17.94A10.9 10.9 0 0 1 12 18c-6.5 0-10-6-10-6a18.5 18.5 0 0 1 5.06-5.94" />
-              <path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.5 0 10 6 10 6a18.5 18.5 0 0 1-2.16 3.19" />
+              <path
+                d="M17.94 17.94A10.9 10.9 0 0 1 12 18c-6.5 0-10-6-10-6a18.5 18.5 0 0 1 5.06-5.94"
+              />
+              <path
+                d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.5 0 10 6 10 6a18.5 18.5 0 0 1-2.16 3.19"
+              />
               <line x1="2" y1="2" x2="22" y2="22" />
             </svg>
           </button>
         </div>
 
-        <div v-if="loginError" class="m-alert m-alert-error" style="margin-bottom: 12px">
+        <div
+          v-if="loginError"
+          class="m-alert m-alert-error"
+          style="margin-bottom: 12px"
+        >
           {{ loginError }}
         </div>
 
@@ -256,10 +266,10 @@ onMounted(async () => {
           {{ busy ? "正在登录…" : "进入工作台" }}
         </button>
 
-        <template v-if="(wecom && insideWeCom()) || (wecomQr && !insideWeCom())">
-          <div class="bb-or-divider">
-            <span /><em>或</em><span />
-          </div>
+        <template
+          v-if="(wecom && insideWeCom()) || (wecomQr && !insideWeCom())"
+        >
+          <div class="bb-or-divider"><span /><em>或</em><span /></div>
 
           <button
             v-if="wecom && insideWeCom()"
@@ -278,7 +288,9 @@ onMounted(async () => {
               stroke-linecap="round"
               stroke-linejoin="round"
             >
-              <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
+              <path
+                d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+              />
             </svg>
             企业微信登录
           </button>
@@ -300,7 +312,9 @@ onMounted(async () => {
               stroke-linecap="round"
               stroke-linejoin="round"
             >
-              <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
+              <path
+                d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+              />
             </svg>
             企业微信扫码登录
           </button>
@@ -403,7 +417,9 @@ onMounted(async () => {
   padding: 0 12px;
   height: 48px;
   margin-bottom: 14px;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 .bb-input-row:focus-within {
   border-color: var(--m-primary);

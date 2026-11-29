@@ -12,9 +12,12 @@ services:
         JWT_SECRET: ${JWT_SECRET:?请在 .env 配置独立随机 JWT_SECRET}
         APP_ENV: ${APP_ENV:-production}
         PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8086}
+        MOBILE_PUBLIC_URL: ${MOBILE_PUBLIC_URL:-}
         WECOM_CORP_ID: ${WECOM_CORP_ID:-}
         WECOM_AGENT_ID: ${WECOM_AGENT_ID:-}
         WECOM_SECRET: ${WECOM_SECRET:-}
+        WECOM_MOBILE_AGENT_ID: ${WECOM_MOBILE_AGENT_ID:-}
+        WECOM_MOBILE_SECRET: ${WECOM_MOBILE_SECRET:-}
         WECOM_DIRECTORY_SECRET: ${WECOM_DIRECTORY_SECRET:-}
         SMTP_HOST: ${SMTP_HOST:-}
         SMTP_PORT: ${SMTP_PORT:-587}
@@ -91,6 +94,15 @@ services:
     build: ./frontend
     ports:
       - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8086}:80"
+    depends_on:
+      backend: {condition: service_healthy}
+    restart: unless-stopped
+  mobile-frontend:
+    image: meeting-actions-mobile:latest
+    pull_policy: never
+    build: ./mobile
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${MOBILE_PORT:-4024}:80"
     depends_on:
       backend: {condition: service_healthy}
     restart: unless-stopped

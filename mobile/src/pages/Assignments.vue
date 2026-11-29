@@ -12,13 +12,8 @@ import {
   thisFriday,
 } from "../api/client";
 import { chineseError } from "../api/errorMessages";
-import {
-  assignmentDeliveryMessage,
-  confirmAssignedTodo,
-  type NativeResult,
-} from "../api/nativeAssignment";
+import { assignmentDeliveryMessage } from "../api/nativeAssignment";
 import { isEmployeeAccount, withDirectoryDetails } from "../api/people";
-import { insideWeCom } from "../api/wecom";
 import PeoplePicker from "../components/PeoplePicker.vue";
 
 const router = useRouter();
@@ -27,7 +22,6 @@ const options = ref<any>(null);
 const loading = ref(false);
 const loadError = ref("");
 const busy = ref(false);
-const nativeResult = ref<NativeResult | null>(null);
 
 const form = ref({
   content: "",
@@ -143,7 +137,6 @@ async function submit() {
   );
 
   busy.value = true;
-  nativeResult.value = null;
   try {
     const task = await api("/direct-assignments", "POST", {
       ...payload,
@@ -163,9 +156,6 @@ async function submit() {
       owner_ids: [],
       verifier_id: state.me?.id || "",
     };
-    if (options.value?.native_todo_auto_confirm && options.value?.wecom_bound) {
-      nativeResult.value = await confirmAssignedTodo(task);
-    }
   } finally {
     busy.value = false;
   }
@@ -201,22 +191,15 @@ onMounted(() => run(load));
       <div v-if="loading" class="m-empty">
         <van-loading size="22">读取可派发人员范围…</van-loading>
       </div>
-      <div v-else-if="loadError" class="m-alert m-alert-error">{{ loadError }}</div>
+      <div v-else-if="loadError" class="m-alert m-alert-error">
+        {{ loadError }}
+      </div>
 
       <template v-else-if="options">
         <div
-          v-if="nativeResult"
-          class="m-alert"
-          :class="
-            nativeResult.state === 'created'
-              ? 'm-alert-success'
-              : 'm-alert-info'
-          "
+          class="m-card"
+          style="display: flex; flex-direction: column; gap: 14px"
         >
-          {{ nativeResult.message }}
-        </div>
-
-        <div class="m-card" style="display: flex; flex-direction: column; gap: 14px">
           <div>
             <label class="m-label m-label-req">任务内容</label>
             <textarea
@@ -229,7 +212,9 @@ onMounted(() => run(load));
 
           <div>
             <label class="m-label m-label-req">
-              责任人（{{ options.scope === "all" ? "全部在用员工" : "授权部门范围" }}）
+              责任人（{{
+                options.scope === "all" ? "全部在用员工" : "授权部门范围"
+              }}）
             </label>
             <PeoplePicker
               v-model="form.owner_ids"
@@ -299,9 +284,9 @@ onMounted(() => run(load));
               ? "任务建立后将排队发送企业微信应用消息。"
               : "应用消息通知当前关闭，责任人可登录系统查看任务。"
           }}
-          <template v-if="options.native_todo_auto_confirm && insideWeCom()">
-            派发后将自动弹出企微原生待办确认窗。
-          </template>
+          <span
+            >所有提醒统一由电脑版企微应用发送；原生待办请从原应用的确认通知处理。</span
+          >
         </div>
       </template>
     </section>

@@ -13,12 +13,15 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:56386/0"
     storage_dir: Path = Path(__file__).resolve().parents[3] / "storage"
     public_url: str = "http://localhost:5176"
+    mobile_public_url: str = ""
     jwt_secret: str = "local-development-only-change-before-deploy-32chars"
     token_minutes: int = 480
     cors_origins: list[str] = ["http://localhost:5176", "http://127.0.0.1:5176"]
     wecom_corp_id: str = ""
     wecom_agent_id: str = ""
     wecom_secret: str = ""
+    wecom_mobile_agent_id: str = ""
+    wecom_mobile_secret: str = ""
     wecom_directory_secret: str = ""
     smtp_host: str = ""
     smtp_port: int = 587

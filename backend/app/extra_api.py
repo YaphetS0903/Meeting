@@ -3,10 +3,10 @@ import mimetypes
 from datetime import date
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -51,6 +51,7 @@ from app.services.integrations import (
     DeliveryUncertain,
     NotConfigured,
     ProviderRejected,
+    oauth_base_url,
     oauth_cookie_name,
     oauth_url,
     oauth_user,
@@ -814,18 +815,27 @@ def retry(identifier: str, body: Retry, db: Session = Depends(get_db), user: Use
 
 
 @router.get("/auth/options")
-def login_options():
+def login_options(client: Literal["desktop", "mobile"] = "desktop"):
     s = get_settings()
+    if client == "mobile":
+        enabled = bool(s.wecom_corp_id and s.wecom_mobile_secret and s.wecom_mobile_agent_id
+                       and s.mobile_public_url.strip())
+        return {"wecom": enabled, "wecom_qr": False, "desktop_url": s.public_url.rstrip("/"),
+                "native_todo_sdk": False}
     enabled = bool(s.wecom_corp_id and s.wecom_secret and s.wecom_agent_id)
     return {"wecom": enabled, "wecom_qr": enabled}
 
 
 @router.get("/auth/wecom/url")
 def wecom_url(
-    request: Request, response: Response, return_to: str = "/tasks", mode: Literal["oauth", "qr"] = "oauth"
+    request: Request,
+    response: Response,
+    return_to: str = "/tasks",
+    mode: Literal["oauth", "qr"] = "oauth",
+    client: Literal["desktop", "mobile"] = "desktop",
 ):
     try:
-        url, state = oauth_url(return_to, mode)
+        url, state = oauth_url(return_to, mode, client)
     except (NotConfigured, ProviderRejected) as exc:
         raise HTTPException(422, str(exc)) from exc
     # Each attempt owns its cookie so another tab cannot replace its CSRF binding.
@@ -833,12 +843,13 @@ def wecom_url(
     previous = [name for name in request.cookies if name.startswith("wecom_oauth_")]
     for name in previous[:-7]:
         response.delete_cookie(name, path="/api/auth/wecom")
+    callback_base = oauth_base_url(client)
     response.set_cookie(
         oauth_cookie_name(state),
         state,
         max_age=600,
         httponly=True,
-        secure=get_settings().public_url.startswith("https://"),
+        secure=callback_base.startswith("https://"),
         samesite="lax",
         path="/api/auth/wecom",
     )
@@ -849,6 +860,17 @@ def wecom_url(
 class OAuthExchange(BaseModel):
     code: str = Field(min_length=1, max_length=512)
     state: str = Field(min_length=1, max_length=128)
+    client: Literal["desktop", "mobile"] | None = None
+
+
+@router.get("/auth/wecom/mobile-callback", include_in_schema=False)
+def legacy_mobile_callback(code: str = Query(default="", max_length=512),
+                           state: str = Query(default="", max_length=128)):
+    # Retain the previously deployed callback for in-flight links. The new app
+    # returns directly to port 4024 and never trusts a caller-supplied origin.
+    query = urlencode({k: v for k, v in (("code", code), ("state", state)) if v})
+    target = oauth_base_url("mobile") + "/tasks" + ("?" + query if query else "")
+    return RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/auth/wecom/exchange")
@@ -863,14 +885,14 @@ def wecom_exchange(
         cookie_name = oauth_cookie_name(body.state)
         # Existing links issued before this release retain their original cookie.
         cookie = request.cookies.get(cookie_name, wecom_oauth)
-        user, return_to = oauth_user(db, body.code, body.state, cookie)
+        user, return_to = oauth_user(db, body.code, body.state, cookie, body.client)
     except (NotConfigured, ProviderRejected) as exc:
         raise HTTPException(422, str(exc)) from exc
     response.delete_cookie(cookie_name, path="/api/auth/wecom")
     if cookie_name not in request.cookies:
         response.delete_cookie("wecom_oauth", path="/api/auth/wecom")
     response.headers["Cache-Control"] = "no-store"
-    audit(db, user, "auth.login", user, after={"method": "企业微信"})
+    audit(db, user, "auth.login", user, after={"method": "企业微信", "client": body.client or "desktop"})
     return {"access_token": issue_token(user), "token_type": "bearer", "return_to": return_to}
 
 
