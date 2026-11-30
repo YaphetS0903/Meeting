@@ -1,80 +1,62 @@
 # 会议纪要任务单系统
 
-会议纪要、历史文件导入、任务派发与验证、统计导出，以及企业微信登录、应用消息和原生待办集成。
+这是一套供企业员工使用的会议与任务管理系统。每次例会可以沿用同一会议系列，回顾上次布置的工作，再把本次决定落实到责任人和计划完成日期。会外临时安排的工作，也可以直接派发给员工。电脑和手机共用同一份纪要、任务和员工权限。
 
-技术栈：Vue 3 / TypeScript / Element Plus / Vite + FastAPI / SQLAlchemy / PostgreSQL 16 / Celery / Redis 7。PDF 内嵌 Noto Sans SC 字体，许可证见 `backend/app/assets/fonts/OFL.txt`。
+## 一场周会怎么用
 
-## 交接与开发进度
+1. **会前准备**　在「会议纪要与任务单」打开对应系列，例如「财务部周例会」。首次召开时可以先建系列；已有上次纪要时，可以接续新建，带入需要回顾的任务。
+2. **会上记录**　在「上期会议任务跟踪情况」逐项核对结果，需要继续做的工作可延续到本次安排。在「本次会议任务部署」写清工作要求、责任人和计划完成时间。
+3. **发布纪要**　主持人或编制人核对后发布。相关员工可以按系列查阅已发布纪要，也可以下载 Excel 或 PDF。需要协助修改纪要的员工可申请编辑权限，由主持人审批。
+4. **会后落实**　责任人在「我的待办」提交完成说明及凭据，验证人在「待我验证」通过或驳回申请。下次开会时可以继续回顾这些工作的结果。
 
-接手开发先读 [最新源码同步说明](docs/源码同步-2026-11-23.md)，再参考 [开发维护交接](docs/开发维护交接-2026-10-23.md) 中的代码导航、配置分工、开发启动和生产维护说明。
+会议达成率按本次回顾的上期任务计算。多人共同负责的事项按责任人分别评定，本次新布置的工作留到后续会议回顾。
 
-本次源码同步日期为 **2026-11-23**，最近已部署版本为 **`review-task-drag-20261123`**，当前源码数据库迁移头为 `20261110_custom_roles`。本次仅同步 Git 仓库；历史文档中的数量、开关和验收结论仅代表各自记录日期。
+## 日常工作入口
 
-- [业务基线](开发计划.md)
-- [开发进度与发布记录](docs/开发进度.md)
-- [使用与运维](docs/使用与运维.md)
-- [最近九项修复与验证](docs/Bug修复-2026-10-20.md)
-- [需求验收矩阵](docs/需求验收矩阵.md)
-- [企业微信长期接入方案](docs/企业微信待办长期接入方案-2026-10-13.md)
-- [手机版企微登录与双入口提醒](docs/手机版企微登录-2026-11-27.md)
+| 要做的事 | 从哪里开始 |
+| --- | --- |
+| 会外给员工布置工作 | 在「直接派发任务」填写工作要求和计划完成时间，选择责任人和验证人。可选员工由角色的派发权限决定，例如指定部门及其子部门，或全部在用员工。 |
+| 跟进自己布置的工作 | 在「我派发的任务」查看进度和办理记录。获授权的管理人员可在「任务总览」查看职责范围内的任务。 |
+| 查以前负责过的任务 | 在「我的待办」切换到「历史任务单」，可按状态、会议名称或任务内容查找，也能查看已关闭的任务。 |
+| 把已有任务单整理成纪要 | 在对应会议系列点「导入任务单」，上传 Excel、PDF 或会议任务单照片。系统生成可编辑草稿，核对人员、日期和事项后手动发布。 |
+| 查看统计 | 在「统计报表」查看绩效、会议纪要和直接派发任务统计，按需筛选并导出。 |
 
-## 功能
+## 电脑与手机
 
-- 会议系列、会议模板、草稿自动保存、预览、发布修订、上期回顾和接续新建。
-- Excel / Word 历史导入、人员纠错、AI 辅助建议、人工确认入库与原件追溯。
-- 直接派发、岗位与部门权限、多人共同任务、完成申请、验证、移交、撤回和周期任务。
-- 会议编辑申请、版本追溯、上期任务拖动排序、PDF / Excel 导出与鉴权附件。
-- 绩效统计、会议纪要统计（含中高层会议）和直接派发任务统计。
-- 自定义角色、员工权限、操作日志、任务单导入与多人任务结果评定。
-- 密码修改、企业微信工作台自动登录、浏览器扫码登录、通讯录同步及应用消息。
-- 派发人确认创建企微原生待办、关联恢复、事务队列、独立监控、告警与备份恢复。
+员工可从企业微信工作台打开对应应用，自动登录后按自己的权限查看和办理任务。电脑浏览器也支持企业微信扫码登录。
 
-功能验证范围以最新源码同步说明和各日期发布记录为准；旧交接文档中的待验收事项需结合后续记录核对。
+任务提醒、会议通知和验证消息统一由**电脑版企业微信应用**发送。配置手机入口后，通知中会同时提供电脑版和手机版链接，方便员工直接打开对应会议或任务。**手机版企业微信应用**仅用于身份登录。应用主页、可信域名和环境变量的设置见[企业微信双端接入说明](docs/手机版企微登录-2026-11-27.md)。
 
-## Docker 启动
+## 本地启动
 
-需要 Docker 和 Compose v2。在新环境复制配置；已有环境不覆盖 `.env`。
+以下步骤适用于首次在本机使用 Docker 和 Docker Compose v2 运行完整系统。
 
-```bash
-cp .env.example .env
-mkdir -p storage monitor-state backups native-todo
-```
+1. 在仓库根目录准备配置和持久化目录。
 
-本地 Docker 的 `.env` 设置 `PUBLIC_URL=http://localhost:8086`。Linux 需将持久目录交给容器用户（默认 UID/GID 10001）。生产另设独立 JWT、数据库密码及实际入口。然后运行：
+   ```bash
+   cp -n .env.example .env
+   mkdir -p storage monitor-state backups native-todo
+   ```
 
-```bash
-docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --build
-# 仅首次创建管理员；随机密码写入 storage/local-admin-credentials.txt
-docker compose -f docker-compose.yml -f docker-compose.app.yml exec backend \
-  python -m app.cli bootstrap --generate-password
-curl -f http://localhost:8086/api/health
-```
+2. 在 `.env` 中将 `PUBLIC_URL` 设置为 `http://localhost:8086`，将 `MOBILE_PUBLIC_URL` 设置为 `http://localhost:4024`。本地可先用管理员账号登录，企微配置可留空。Linux 上需确保容器用户对新建目录有写权限，默认 UID 和 GID 均为 `10001`。
 
-访问 <http://localhost:8086>。首次管理员账号为 `admin`，密码为初始化时生成的随机值。七个服务为 backend、worker、beat、monitor、frontend、postgres、redis。同一环境只运行一个 beat。
+3. 启动服务并创建首个管理员。
 
-## 本地开发
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --build
+   docker compose -f docker-compose.yml -f docker-compose.app.yml exec backend \
+     python -m app.cli bootstrap --generate-password
+   ```
 
-需要 Python 3.12+、uv、Node.js 22.12+（建议 24）及 npm。开发 `.env` 使用本地连接并保持外部服务关闭。
+   首次初始化生成的账号为 `admin`，密码保存在宿主机的 `storage/local-admin-credentials.txt`。浏览器可打开[本地电脑版](http://localhost:8086)或[本地手机版](http://localhost:4024)。
 
-```bash
-docker compose up -d postgres redis
-cd backend
-uv sync --frozen --python 3.12
-uv run alembic upgrade head
-uv run python -m app.cli bootstrap --generate-password
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8016
-```
+## 项目结构与运维
 
-另开终端执行 `cd frontend && npm ci && npm run dev`，访问 <http://localhost:5176>；API 文档为 <http://127.0.0.1:8016/docs>。worker、beat、检查命令和隔离测试配置见交接文档。
+| 目录 | 内容 |
+| --- | --- |
+| `frontend/` | 电脑版网页，使用 Vue 3、TypeScript 和 Element Plus |
+| `mobile/` | 手机版网页，使用 Vue 3、TypeScript 和 Vant |
+| `backend/` | FastAPI 接口、SQLAlchemy 数据模型、Alembic 迁移和 Celery 后台任务 |
+| `scripts/` | 部署打包、健康检查、备份与恢复演练脚本 |
 
-## 源码交接包
-
-在已提交且工作区干净的仓库中运行：
-
-```bash
-python3 scripts/package-handoff.py
-```
-
-压缩包及 SHA-256 校验文件生成在 `交接包/`。ZIP 包含与提交一致的源码、迁移、测试、文档、字体及许可证，并附提交信息和逐文件校验清单。实际 `.env`、密码、授权缓存、数据库、附件、原始业务文件和依赖目录不进入仓库或交接源码包；接管现有生产环境所需的私有配置与一致性数据备份由负责人另行移交。
-
-Linux 部署用 tar 包可通过 `bash scripts/package-deploy.sh /tmp/meeting-actions-deploy.tar.gz` 生成。部署维护前先阅读运维文档，保留旧镜像与备份。
+业务数据保存在 PostgreSQL，后台任务使用 Redis。生产部署前请设置独立的 `JWT_SECRET`、数据库密码及两个前端的实际访问地址。部署和数据备份见[使用与运维](docs/使用与运维.md)，运行状态检查见[监控与告警](docs/监控与告警.md)。PDF 导出所用字体的授权见 [Noto Sans SC 许可证](backend/app/assets/fonts/OFL.txt)。
