@@ -59,6 +59,7 @@ const page = ref(1),
 let loadGeneration = 0;
 let detailGeneration = 0;
 let disposed = false;
+const currentInboxStatuses = ["到期未验证", "未到期验证", "未到期", "未完成"];
 const inboxStatuses = [
   "到期未验证",
   "未到期验证",
@@ -70,7 +71,7 @@ const inboxStatuses = [
 const statusOptions = computed(() =>
   (historyView.value
     ? [...inboxStatuses, "关闭", "已撤回", "部分完成"]
-    : inboxStatuses
+    : currentInboxStatuses
   ).map((value) => ({ value, label: value === "关闭" ? "已关闭" : value })),
 );
 const taskStatus = (task: any) => {
@@ -182,12 +183,28 @@ async function refreshAfterAction(id: string, generation: number) {
   if (generation === detailGeneration) await open(id, true);
   if (!disposed) await load(true);
 }
+const myApplyCount = computed(() => selected.value?.my_apply_count ?? 0);
+const maxApplyCount = computed(() => selected.value?.max_apply_count ?? 3);
+const hasMyPending = computed(() =>
+  Boolean(selected.value?.requests?.some((x: any) => x.state === "pending" && x.applicant_id === state.me?.id)),
+);
+const hasOtherPending = computed(() =>
+  Boolean(selected.value?.requests?.some((x: any) => x.state === "pending" && x.applicant_id !== state.me?.id)),
+);
+const applyLimitReached = computed(
+  () =>
+    !historyView.value &&
+    selected.value?.owner_ids?.includes(state.me?.id) &&
+    !selected.value?.closed_at &&
+    myApplyCount.value >= maxApplyCount.value,
+);
 const canApply = computed(
   () =>
     !historyView.value &&
-    selected.value?.owner_ids.includes(state.me.id) &&
+    selected.value?.owner_ids?.includes(state.me?.id) &&
     !selected.value?.closed_at &&
-    !selected.value?.requests.some((x) => x.state === "pending"),
+    !hasOtherPending.value &&
+    myApplyCount.value < maxApplyCount.value,
 );
 async function apply() {
   const task = selected.value;
@@ -200,22 +217,32 @@ async function apply() {
       explanation: explanation.value,
       evidence_ids: evidence.value.map((x) => x.id),
     });
-    ElMessage.success("完成申请已提交，等待验证");
+    explanation.value = "";
+    evidence.value = [];
+    key.value = clientId();
+    ElMessage.success(hasMyPending.value ? "已重新提交完成凭证，等待验证" : "完成申请已提交，等待验证");
     await refreshAfterAction(task.id, generation);
   } finally {
     sending.value = false;
   }
 }
 async function upload(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0];
-  if (!f) return;
+  const input = e.target as HTMLInputElement;
+  const files = Array.from(input.files || []);
+  if (!files.length || !selected.value) return;
   const task = selected.value;
   const generation = detailGeneration;
-  const form = new FormData();
-  form.append("file", f);
-  const uploaded = await api("/files?task_id=" + task.id, "POST", form);
-  if (!disposed && generation === detailGeneration)
-    evidence.value.push(uploaded);
+  try {
+    for (const f of files) {
+      const form = new FormData();
+      form.append("file", f);
+      const uploaded = await api("/files?task_id=" + task.id, "POST", form);
+      if (!disposed && generation === detailGeneration)
+        evidence.value.push(uploaded);
+    }
+  } finally {
+    input.value = "";
+  }
 }
 async function saveChange() {
   if (!change.value.due_date) {
@@ -425,7 +452,11 @@ onMounted(() =>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="t in rows" :key="t.id" class="task-row">
+          <tr
+            v-for="t in rows"
+            :key="t.id"
+            class="task-row"
+          >
             <td class="task-date">{{ t.inbox_meeting_date || "—" }}</td>
             <td class="task-subject">
               {{ meetingTitle(t) }}
@@ -442,7 +473,12 @@ onMounted(() =>
                 {{ t.content }}
               </button>
             </td>
-            <td class="task-date">{{ t.due_date || "未设置" }}</td>
+            <td
+              class="task-date"
+              :class="{ 'is-overdue': !historyView && taskStatus(t) === '到期未验证' }"
+            >
+              {{ t.due_date || "未设置" }}
+            </td>
             <td>{{ t.owner_names.join("、") }}</td>
             <td>{{ t.verifier_name }}</td>
             <td>
@@ -473,7 +509,11 @@ onMounted(() =>
       </table>
     </div>
     <ul v-if="rows.length" class="task-mobile-list" aria-label="待办任务">
-      <li v-for="t in rows" :key="t.id" class="task-mobile-row">
+      <li
+        v-for="t in rows"
+        :key="t.id"
+        class="task-mobile-row"
+      >
         <div class="task-mobile-heading">
           <button
             class="task-title-button"
@@ -504,7 +544,7 @@ onMounted(() =>
           </div>
           <div>
             <dt>截止日期</dt>
-            <dd>{{ t.due_date || "未设置" }}</dd>
+            <dd :class="{ 'is-overdue': !historyView && taskStatus(t) === '到期未验证' }">{{ t.due_date || "未设置" }}</dd>
           </div>
           <div>
             <dt>责任人</dt>
@@ -629,7 +669,7 @@ onMounted(() =>
         {{ selected.issuer_name }}直接派发
       </p>
       <section v-if="canApply" class="panel section-body">
-        <h3>已完成申请</h3>
+        <h3>提交完成申请</h3>
         <p class="muted small">提交后由验证人确认关闭任务。</p>
         <label for="explanation">完成说明</label
         ><el-input
@@ -639,9 +679,9 @@ onMounted(() =>
           :rows="4"
           placeholder="说明已完成的工作和相关依据"
         /><label class="upload-button"
-          >添加完成证据<input type="file" @change="(e) => run(() => upload(e))"
+          >添加完成证据（支持多选/多次添加）<input type="file" multiple @change="(e) => run(() => upload(e))"
         /></label>
-        <p v-for="f in evidence" :key="f.id">{{ f.filename }}</p>
+        <p v-for="f in evidence" :key="f.id" style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span>{{ f.filename }}</span><el-button link type="danger" size="small" @click="evidence = evidence.filter((x) => x.id !== f.id)">移除</el-button></p>
         <el-button
           type="primary"
           :loading="sending"
@@ -674,6 +714,7 @@ onMounted(() =>
           ><strong>{{
             {
               pending: "待验证",
+              superseded: "已重新提交",
               approved: "验证通过",
               rejected: "已驳回",
               invalidated: "申请失效",
@@ -728,10 +769,18 @@ onMounted(() =>
           :closable="false"
         />
         <el-form-item label="任务内容"
-          ><el-input v-model="change.content" type="textarea" /></el-form-item
+          ><el-input
+            v-model="change.content"
+            type="textarea"
+            :readonly="selected.content_locked"
+          />
+          <p v-if="selected.content_locked" class="muted">
+            未完成事项延续后，工作内容及要求不可修改。
+          </p></el-form-item
         ><el-form-item label="补充说明"
           ><el-input
             v-model="change.requirements"
+            :readonly="selected.content_locked"
             type="textarea"
             :rows="3"
             placeholder="补充验收标准或注意事项" /></el-form-item
@@ -942,6 +991,11 @@ onMounted(() =>
 .task-row:hover,
 .task-row:focus-within {
   background: #f7faff;
+}
+.task-date.is-overdue,
+dd.is-overdue {
+  color: #dc2626;
+  font-weight: 600;
 }
 .task-source {
   display: block;

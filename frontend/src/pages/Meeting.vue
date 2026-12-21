@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { chineseError, reportClientError } from "../errorMessages";
 import NewMeetingSetup from "../components/NewMeetingSetup.vue";
+import MeetingTableScroll from "../components/MeetingTableScroll.vue";
 import {
   ref,
   computed,
@@ -54,6 +55,7 @@ import MailCcSelect from "../components/MailCcSelect.vue";
 const PdfPreview = defineAsyncComponent(
   () => import("../components/PdfPreview.vue"),
 );
+import DirectReviewRows from "../components/DirectReviewRows.vue";
 import StatusTag from "../components/StatusTag.vue";
 import MeetingNativeTodos from "../components/MeetingNativeTodos.vue";
 import OwnerResultsDialog from "../components/OwnerResultsDialog.vue";
@@ -143,6 +145,7 @@ const route = useRoute(),
   basicInfoEditing = ref(false),
   participantsExpanded = ref(false),
   participantDialogVisible = ref(false),
+  confirmedRosterClear = ref(false),
   participantDraftIds = ref<string[]>([]),
   onlineParticipantDraftIds = ref<string[]>([]),
   archiveSeriesDialogVisible = ref(false),
@@ -191,6 +194,13 @@ function partialResultLabel(item: any) {
   ).length;
   return `部分完成（${done}/${owners.length}）`;
 }
+function hasUnfinishedOwners(item: any) {
+  return (
+    item.status === "未完成" ||
+    (item.status === "部分完成" &&
+      Object.values(item.owner_results || {}).includes("未完成"))
+  );
+}
 function openOwnerAssessment(item: any) {
   ownerAssessment.value = {
     itemId: item.id,
@@ -199,6 +209,432 @@ function openOwnerAssessment(item: any) {
     result: JSON.stringify([item.status, item.owner_results || {}]),
   };
 }
+const reviewTaskStates = computed<Record<string, any>>(
+  () => meeting.value?.review_task_states || {},
+);
+const inactiveUserMap = computed<Record<string, string>>(
+  () => meeting.value?.inactive_users || {},
+);
+function itemInactiveOwners(item: any): { id: string; name: string }[] {
+  const map = inactiveUserMap.value;
+  return (item?.owner_ids || [])
+    .filter((uid: string) => Boolean(map[uid]))
+    .map((uid: string) => ({ id: uid, name: map[uid] }));
+}
+const reassignMode = ref(false);
+const handover = ref<{
+  open: boolean;
+  taskId: string;
+  taskContent: string;
+  restoreUsers: {
+    id: string;
+    name: string;
+    active: false;
+    department_id?: string;
+  }[];
+  expectedTaskVersion?: number;
+  ownerOptions: { id: string; name: string; inactive: boolean }[];
+  fromUserId: string;
+  toUserId: string;
+  applyAll: boolean;
+  reason: string;
+  submitting: boolean;
+}>({
+  open: false,
+  taskId: "",
+  taskContent: "",
+  restoreUsers: [],
+  ownerOptions: [],
+  fromUserId: "",
+  toUserId: "",
+  applyAll: false,
+  reason: "",
+  submitting: false,
+});
+const handoverRestoreIds = computed(() =>
+  handover.value.restoreUsers.map((person) => person.id),
+);
+const restoringHandover = computed(() =>
+  handoverRestoreIds.value.includes(handover.value.toUserId),
+);
+const handoverCandidates = computed(() => [
+  ...(participantPeople.value.length
+    ? participantPeople.value
+    : state.directory.users || []
+  ).filter(
+    (person: any) =>
+      person &&
+      person.active !== false &&
+      person.id !== handover.value.fromUserId,
+  ),
+  ...handover.value.restoreUsers,
+]);
+const handoverFromOption = computed(
+  () =>
+    handover.value.ownerOptions.find(
+      (o) => o.id === handover.value.fromUserId,
+    ) || null,
+);
+const handoverSameOwnerOpenCount = computed(() => {
+  const uid = handover.value.fromUserId;
+  if (!uid) return 0;
+  return (draft.value?.items || []).filter(
+    (row: any) =>
+      row.section === "review" &&
+      row.task_id &&
+      !isReviewTaskClosed(row) &&
+      (row.owner_ids || []).includes(uid),
+  ).length;
+});
+async function openHandover(item: any) {
+  if (!item?.task_id || isReviewTaskClosed(item)) return;
+  const map = inactiveUserMap.value;
+  const opts = (item.owner_ids || []).map((uid: string) => ({
+    id: uid,
+    name: map[uid] || person(uid) || uid,
+    inactive: Boolean(map[uid]),
+  }));
+  if (!opts.length) return;
+  const isAdmin = Boolean(state.me?.is_admin);
+  if (!isAdmin && opts.every((o: any) => o.inactive)) {
+    ElMessage.warning("已离职责任人仅限系统管理员转派");
+    return;
+  }
+  const defaultFrom = isAdmin
+    ? opts.find((o: any) => o.inactive) || opts[0]
+    : opts.find((o: any) => !o.inactive) || opts[0];
+  handover.value = {
+    open: true,
+    taskId: item.task_id,
+    taskContent: item.content || "",
+    restoreUsers: [],
+    ownerOptions: opts,
+    fromUserId: defaultFrom.id,
+    toUserId: "",
+    applyAll: false,
+    reason: "",
+    submitting: false,
+  };
+  const target = handover.value;
+  const generation = pageGeneration;
+  try {
+    const params = new URLSearchParams({ task_id: target.taskId });
+    const result = await api(
+      `/meetings/${meeting.value.id}/handover-owner/candidates?${params}`,
+    );
+    if (
+      handover.value !== target ||
+      !target.open ||
+      generation !== pageGeneration
+    )
+      return;
+    target.restoreUsers = result.users || [];
+    target.expectedTaskVersion = result.version;
+  } catch (err) {
+    if (
+      handover.value === target &&
+      target.open &&
+      generation === pageGeneration
+    )
+      ElMessage.warning(
+        chineseError(err, "无法读取离职原责任人，请刷新后重试"),
+      );
+  }
+}
+async function confirmHandover() {
+  if (!handover.value.fromUserId) {
+    ElMessage.warning("请选择要转出的原责任人");
+    return;
+  }
+  if (handoverFromOption.value?.inactive && !state.me?.is_admin) {
+    ElMessage.warning("仅系统管理员可转派已离职责任人");
+    return;
+  }
+  if (!handover.value.toUserId) {
+    ElMessage.warning("请选择新接手人");
+    return;
+  }
+  if (handover.value.fromUserId === handover.value.toUserId) {
+    ElMessage.warning("新接手人不能与原责任人相同");
+    return;
+  }
+  if (!meeting.value?.id) return;
+  handover.value.submitting = true;
+  try {
+    if (dirty.value) {
+      const ok = await save(false);
+      if (!ok) return;
+    }
+    const res = await api(
+      "/meetings/" + meeting.value.id + "/handover-owner",
+      "POST",
+      {
+        task_id: handover.value.taskId,
+        from_user_id: handover.value.fromUserId,
+        to_user_id: handover.value.toUserId,
+        apply_all_in_meeting:
+          !restoringHandover.value && handover.value.applyAll,
+        expected_task_version: restoringHandover.value
+          ? handover.value.expectedTaskVersion
+          : undefined,
+        reason: handover.value.reason.trim(),
+      },
+    );
+    handover.value.open = false;
+    ElMessage.success(
+      `已将 ${res.handed_over_count} 项任务从「${res.from_name}」转派给「${res.to_name}」`,
+    );
+    await load(true);
+  } catch (err: any) {
+    ElMessage.error(chineseError(err, "转派失败，请重试"));
+  } finally {
+    handover.value.submitting = false;
+  }
+}
+async function confirmRemoveOwner() {
+  if (!state.me?.is_admin) return;
+  if (!handover.value.fromUserId || !meeting.value?.id) return;
+  if (handover.value.ownerOptions.length <= 1) {
+    ElMessage.warning("该任务仅剩一名责任人，不能直接删除，请使用转派");
+    return;
+  }
+  const name = handoverFromOption.value?.name || "该责任人";
+  try {
+    await ElMessageBox.confirm(
+      handover.value.applyAll
+        ? `确认将本场会议中「${name}」从可删除的多人任务责任人中移除？`
+        : `确认将「${name}」从此条会议纪要任务的责任人中删除？`,
+      "删除责任人",
+      {
+        type: "warning",
+        confirmButtonText: "确认删除",
+        cancelButtonText: "取消",
+      },
+    );
+  } catch {
+    return;
+  }
+  handover.value.submitting = true;
+  try {
+    if (dirty.value) {
+      const ok = await save(false);
+      if (!ok) return;
+    }
+    const res = await api(
+      "/meetings/" + meeting.value.id + "/handover-owner",
+      "POST",
+      {
+        task_id: handover.value.taskId,
+        from_user_id: handover.value.fromUserId,
+        remove_owner: true,
+        apply_all_in_meeting: handover.value.applyAll,
+        reason: handover.value.reason.trim(),
+      },
+    );
+    handover.value.open = false;
+    ElMessage.success(
+      `已从 ${res.handed_over_count} 项任务中删除责任人「${res.from_name}」`,
+    );
+    await load(true);
+  } catch (err: any) {
+    ElMessage.error(chineseError(err, "删除责任人失败，请重试"));
+  } finally {
+    handover.value.submitting = false;
+  }
+}
+function reviewTaskLive(item: any) {
+  return item?.task_id ? reviewTaskStates.value[item.task_id] || null : null;
+}
+function isReviewTaskClosed(item: any) {
+  return Boolean(reviewTaskLive(item)?.closed_at);
+}
+function isReviewTaskApproved(item: any) {
+  return reviewTaskLive(item)?.state === "closed_approved";
+}
+function isReviewTaskPendingEvidence(item: any) {
+  return reviewTaskLive(item)?.state === "pending_verification";
+}
+function reviewTaskReq(item: any) {
+  return reviewTaskLive(item)?.completion_request || null;
+}
+const evidencePreview = ref<{
+  open: boolean;
+  id: string;
+  filename: string;
+  kind: "image" | "pdf" | "text" | "unsupported";
+  url: string;
+  textContent: string;
+  loading: boolean;
+  error: string;
+  zoomed: boolean;
+}>({
+  open: false,
+  id: "",
+  filename: "",
+  kind: "unsupported",
+  url: "",
+  textContent: "",
+  loading: false,
+  error: "",
+  zoomed: false,
+});
+let evidencePreviewGen = 0;
+function clearEvidencePreviewUrl() {
+  if (evidencePreview.value.url) {
+    URL.revokeObjectURL(evidencePreview.value.url);
+    evidencePreview.value.url = "";
+  }
+}
+function closeEvidencePreview() {
+  evidencePreviewGen++;
+  clearEvidencePreviewUrl();
+  evidencePreview.value.open = false;
+  evidencePreview.value.loading = false;
+  evidencePreview.value.error = "";
+  evidencePreview.value.textContent = "";
+  evidencePreview.value.zoomed = false;
+}
+async function downloadCurrentEvidence() {
+  if (!evidencePreview.value.id) return;
+  await run(() =>
+    download(
+      "/files/" + evidencePreview.value.id,
+      evidencePreview.value.filename || "完成凭证",
+    ),
+  );
+}
+async function openReviewEvidence(ev: {
+  id: string;
+  filename?: string;
+  mime_type?: string;
+}) {
+  const gen = ++evidencePreviewGen;
+  clearEvidencePreviewUrl();
+  evidencePreview.value = {
+    open: true,
+    id: ev.id,
+    filename: ev.filename || "完成凭证",
+    kind: "unsupported",
+    url: "",
+    textContent: "",
+    loading: true,
+    error: "",
+    zoomed: false,
+  };
+  try {
+    const res = await fetch("/api/files/" + ev.id + "/preview", {
+      headers: { Authorization: `Bearer ${sessionStorage.getItem("token")}` },
+    });
+    if (gen !== evidencePreviewGen) return;
+    if (!res.ok) {
+      let msg = "该文件暂不支持在线预览，请点击右上角下载原文件查看";
+      try {
+        const body = await res.json();
+        if (body?.detail) msg = String(body.detail);
+      } catch {
+        // ignore parse failure
+      }
+      evidencePreview.value.error = msg;
+      evidencePreview.value.kind = "unsupported";
+      return;
+    }
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    const blob = await res.blob();
+    if (gen !== evidencePreviewGen) return;
+    if (contentType.startsWith("image/")) {
+      evidencePreview.value.kind = "image";
+      evidencePreview.value.url = URL.createObjectURL(blob);
+    } else if (contentType.includes("pdf")) {
+      evidencePreview.value.kind = "pdf";
+      evidencePreview.value.url = URL.createObjectURL(blob);
+    } else if (contentType.startsWith("text/")) {
+      evidencePreview.value.kind = "text";
+      evidencePreview.value.textContent = await blob.text();
+    } else {
+      evidencePreview.value.kind = "unsupported";
+      evidencePreview.value.error =
+        "该文件格式暂不支持在线预览，请点击下载原文件查看";
+    }
+  } catch (err: any) {
+    if (gen !== evidencePreviewGen) return;
+    evidencePreview.value.error =
+      err?.message || "加载凭证预览失败，请尝试下载原文件";
+    evidencePreview.value.kind = "unsupported";
+  } finally {
+    if (gen === evidencePreviewGen) {
+      evidencePreview.value.loading = false;
+    }
+  }
+}
+function syncLiveReviewTaskStates() {
+  if (
+    !editable.value ||
+    selectedVersion.value ||
+    !draft.value ||
+    draft.value.history_backfill
+  )
+    return 0;
+  let changed = 0;
+  const inactiveMap = inactiveUserMap.value;
+  for (const key of ["attendee_ids", "online_attendee_ids"] as const) {
+    const list = draft.value[key] || [];
+    const cleaned = list.filter((uid: string) => !inactiveMap[uid]);
+    if (cleaned.length !== list.length) {
+      draft.value[key] = cleaned;
+      changed++;
+    }
+  }
+  const todayStr = localDate();
+  const refDate =
+    draft.value.meeting_date && draft.value.meeting_date > todayStr
+      ? draft.value.meeting_date
+      : todayStr;
+  for (const item of draft.value.items || []) {
+    if (item.section !== "review") continue;
+    const live = reviewTaskLive(item);
+    if (live) {
+      const req = live.completion_request;
+      if (live.closed_at) {
+        if (item.status !== "已完成") {
+          item.status = "已完成";
+          item.owner_results = {};
+          changed++;
+        }
+        const published = publishedPostponement(item) || null;
+        if (item.postponed_due_date && item.postponed_due_date !== published) {
+          item.postponed_due_date = published;
+          changed++;
+        }
+        const summary = (req?.opinion || req?.explanation || "").trim();
+        if (summary && !(item.notes || "").trim()) {
+          item.notes = summary;
+          changed++;
+        }
+      } else if (live.state === "pending_verification") {
+        const explanation = (req?.explanation || "").trim();
+        if (explanation && !(item.notes || "").trim()) {
+          item.notes = explanation;
+          changed++;
+        }
+      }
+    }
+    const effectiveDue = item.postponed_due_date || item.due_date || "";
+    if (item.status === "未到期" && effectiveDue && effectiveDue < refDate) {
+      item.status = "";
+      item.owner_results = {};
+      if (item.source) delete item.source.continuation_default_status;
+      changed++;
+    }
+  }
+  return changed;
+}
+watch(
+  () => draft.value?.meeting_date,
+  () => {
+    const c = syncLiveReviewTaskStates();
+    if (c > 0) dirty.value = true;
+  },
+);
 function setReviewStatus(item: any, status: string) {
   if (status === "部分完成") {
     openOwnerAssessment(item);
@@ -369,6 +805,7 @@ const archiveSeriesName = computed(() => {
 });
 const previewUrl = ref(""),
   previewLoading = ref(false);
+const previewPreparing = ref(false);
 let previewRequest = 0;
 const mailStates: Record<string, string> = {
   pending: "待发送",
@@ -734,7 +1171,9 @@ const review = computed(
   ),
   arrangements = computed(() => {
     const items = show.value?.items || [];
-    const rows = items.filter((x) => x.section === "new");
+    const rows = items.filter(
+      (x) => x.section === "new" && !x.source?.hide_in_deployment,
+    );
     return [
       ...rows.filter((item) => !isUnfinishedExtension(item, items)),
       ...rows.filter((item) => isUnfinishedExtension(item, items)),
@@ -744,14 +1183,31 @@ function isUnfinishedExtension(item: any, items = show.value?.items || []) {
   return (
     item.section === "new" &&
     (!!item.source?.extended_from_item_id ||
+      !!item.source?.carried_from_review_id ||
       items.some(
         (row: any) =>
           row.section === "review" &&
-          ["未完成", "部分完成"].includes(row.status) &&
+          hasUnfinishedOwners(row) &&
           ((item.task_id && item.task_id === row.task_id) ||
             (item.historical_work_id &&
               item.historical_work_id === row.historical_work_id)),
       ))
+  );
+}
+function contentLocked(item: any) {
+  const items = show.value?.items || [];
+  return (
+    !!meeting.value?.content_locked_item_ids?.includes(item.id) ||
+    isUnfinishedExtension(item, items) ||
+    items.some(
+      (row: any) =>
+        isUnfinishedExtension(row, items) &&
+        (row.source?.extended_from_item_id === item.id ||
+          row.source?.carried_from_review_id === item.id ||
+          (item.task_id && row.task_id === item.task_id) ||
+          (item.historical_work_id &&
+            row.historical_work_id === item.historical_work_id)),
+    )
   );
 }
 function arrangementGroupHeading(item: any, index: number) {
@@ -764,6 +1220,16 @@ function arrangementGroupHeading(item: any, index: number) {
     return "";
   return extended ? "上次未完成延续事项" : "本次新建工作";
 }
+const arrangementNumbers = computed(() => {
+  let fresh = 0,
+    extended = 0;
+  return new Map(
+    arrangements.value.map((item) => [
+      item.id,
+      isUnfinishedExtension(item) ? ++extended : ++fresh,
+    ]),
+  );
+});
 const visibleReview = computed(() =>
   review.value.filter((item: any) =>
     `${item.category || ""} ${item.content || ""} ${item.owner_names?.join("、") || item.owner_ids?.map(person).join("、") || ""}`
@@ -779,7 +1245,7 @@ const visibleArrangements = computed(() =>
   ),
 );
 const reviewSortOpen = ref(false);
-const reviewSortMode = ref<"result" | "owners">("owners");
+const reviewSortMode = ref<"result" | "owners" | "due_date">("owners");
 function sortReview() {
   if (
     !editable.value ||
@@ -794,14 +1260,26 @@ function sortReview() {
     );
     return rank < 0 ? statuses.length + 1 : rank;
   };
+  const dateKey = (item: any) =>
+    (item.postponed_due_date || item.due_date || "").trim() || "9999-99-99";
   const ordered =
     reviewSortMode.value === "owners"
       ? orderReviewByOwners(review.value, meeting.value?.continuation_origins)
-      : [...review.value].sort(
-          (left, right) => resultRank(left) - resultRank(right),
-        );
-  const label = reviewSortMode.value === "owners" ? "责任人分类" : "完成结果";
+      : reviewSortMode.value === "due_date"
+        ? [...review.value].sort((left, right) =>
+            dateKey(left).localeCompare(dateKey(right)),
+          )
+        : [...review.value].sort(
+            (left, right) => resultRank(left) - resultRank(right),
+          );
+  const label =
+    reviewSortMode.value === "owners"
+      ? "责任人分类"
+      : reviewSortMode.value === "due_date"
+        ? "计划完成日期"
+        : "完成结果";
   reviewSortOpen.value = false;
+  reassignMode.value = false;
   if (ordered.every((item, index) => item === review.value[index])) {
     ElMessage.info(`当前已按${label}排序`);
     return;
@@ -813,30 +1291,312 @@ function sortReview() {
   ElMessage.success(`已按${label}排序`);
 }
 const saveActions = ref<HTMLElement | null>(null);
-const addWorkOffset = ref(132);
+const workHeading = ref<HTMLElement | null>(null);
+const meetingHeaderHeight = ref(68);
+const addWorkOffset = ref(68);
+const workHeadingHeight = ref(0);
 watch(
-  saveActions,
-  (bar, _, onCleanup) => {
+  [saveActions, workHeading],
+  ([bar, heading], _, onCleanup) => {
     const header = document.querySelector<HTMLElement>(".topbar");
-    if (!bar || !header) return;
+    if (!header) return;
     const updateOffset = () => {
-      bar.style.setProperty(
-        "--meeting-header-height",
-        `${header.getBoundingClientRect().height}px`,
+      meetingHeaderHeight.value = Math.ceil(
+        header.getBoundingClientRect().height,
       );
-      addWorkOffset.value = Math.ceil(
-        header.getBoundingClientRect().height +
-          bar.getBoundingClientRect().height,
+      addWorkOffset.value =
+        meetingHeaderHeight.value +
+        Math.ceil(bar?.getBoundingClientRect().height ?? 0);
+      workHeadingHeight.value = Math.ceil(
+        heading?.getBoundingClientRect().height ?? 0,
       );
     };
     const observer = new ResizeObserver(updateOffset);
     observer.observe(header);
-    observer.observe(bar);
+    if (bar) observer.observe(bar);
+    if (heading) observer.observe(heading);
     updateOffset();
     onCleanup(() => observer.disconnect());
   },
   { flush: "post" },
 );
+let dragAutoScrollStop: (() => void) | null = null;
+function startDragAutoScroll(anchorEl: HTMLElement | null) {
+  if (dragAutoScrollStop) dragAutoScrollStop();
+  const findScrollContainer = (el: HTMLElement | null): HTMLElement | Window => {
+    let cur = el?.parentElement || null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const style = window.getComputedStyle(cur);
+      const oy = style.overflowY;
+      if ((oy === "auto" || oy === "scroll" || oy === "overlay") && cur.scrollHeight > cur.clientHeight + 4) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return window;
+  };
+  const scroller = findScrollContainer(anchorEl);
+  let pointerY: number | null = null;
+  let rafId = 0;
+
+  const updatePointer = (e: Event) => {
+    const me = e as MouseEvent | DragEvent;
+    if (typeof me.clientY === "number" && (me.clientY > 0 || me.clientX > 0)) {
+      pointerY = me.clientY;
+    } else if ("touches" in e && (e as TouchEvent).touches?.length) {
+      pointerY = (e as TouchEvent).touches[0].clientY;
+    }
+  };
+
+  const step = () => {
+    if (pointerY !== null) {
+      const isWin = scroller === window;
+      const rect = isWin
+        ? { top: 0, bottom: window.innerHeight }
+        : (scroller as HTMLElement).getBoundingClientRect();
+      const stickyTop = Math.max(120, (addWorkOffset.value || 100) + 20);
+      const topThreshold = Math.max(rect.top + 90, stickyTop + 65);
+      const bottomThreshold = rect.bottom - 100;
+      let delta = 0;
+      if (pointerY < topThreshold) {
+        const ratio = Math.min(1, (topThreshold - pointerY) / 120);
+        delta = -Math.ceil(6 + ratio * 16);
+      } else if (pointerY > bottomThreshold) {
+        const ratio = Math.min(1, (pointerY - bottomThreshold) / 100);
+        delta = Math.ceil(6 + ratio * 16);
+      }
+      if (delta !== 0) {
+        if (isWin) {
+          window.scrollBy(0, delta);
+        } else {
+          (scroller as HTMLElement).scrollTop += delta;
+        }
+      }
+    }
+    rafId = window.requestAnimationFrame(step);
+  };
+
+  window.addEventListener("dragover", updatePointer, true);
+  window.addEventListener("pointermove", updatePointer, true);
+  window.addEventListener("mousemove", updatePointer, true);
+  window.addEventListener("touchmove", updatePointer, { capture: true, passive: true });
+  rafId = window.requestAnimationFrame(step);
+
+  dragAutoScrollStop = () => {
+    window.cancelAnimationFrame(rafId);
+    window.removeEventListener("dragover", updatePointer, true);
+    window.removeEventListener("pointermove", updatePointer, true);
+    window.removeEventListener("mousemove", updatePointer, true);
+    window.removeEventListener("touchmove", updatePointer, true);
+    dragAutoScrollStop = null;
+  };
+}
+function stopDragAutoScroll() {
+  if (dragAutoScrollStop) dragAutoScrollStop();
+}
+
+// === Fullscreen Task View Mode ===
+const taskFullscreen = ref(false);
+function toggleTaskFullscreen() {
+  taskFullscreen.value = !taskFullscreen.value;
+}
+function handleFullscreenKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && taskFullscreen.value) {
+    taskFullscreen.value = false;
+  }
+}
+watch(taskFullscreen, (active) => {
+  if (active) {
+    window.addEventListener("keydown", handleFullscreenKeydown);
+    document.body.style.overflow = "hidden";
+  } else {
+    window.removeEventListener("keydown", handleFullscreenKeydown);
+    document.body.style.overflow = "";
+  }
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleFullscreenKeydown);
+  document.body.style.overflow = "";
+});
+
+// === Batch Drag-and-Drop Reorder (Review & Arrangement) ===
+const reviewBatchMode = ref(false);
+const selectedReviewIds = ref<string[]>([]);
+const lastSelectedReviewIdx = ref<number | null>(null);
+
+function toggleReviewBatchMode() {
+  reviewBatchMode.value = !reviewBatchMode.value;
+  if (!reviewBatchMode.value) {
+    selectedReviewIds.value = [];
+    lastSelectedReviewIdx.value = null;
+  }
+}
+function toggleReviewSelect(id: string, idx: number, event?: MouseEvent) {
+  const cur = new Set(selectedReviewIds.value);
+  if (event?.shiftKey && lastSelectedReviewIdx.value !== null) {
+    const start = Math.min(lastSelectedReviewIdx.value, idx);
+    const end = Math.max(lastSelectedReviewIdx.value, idx);
+    for (let k = start; k <= end; k++) {
+      const row = visibleReview.value[k];
+      if (row) cur.add(row.id);
+    }
+  } else if (cur.has(id)) {
+    cur.delete(id);
+  } else {
+    cur.add(id);
+  }
+  selectedReviewIds.value = Array.from(cur);
+  lastSelectedReviewIdx.value = idx;
+}
+function reorderReviewBlock(ids: string[], targetVisibleIdx: number) {
+  if (readOnlyView.value || loading.value || carrying.value || !ids.length) return;
+  const selectedSet = new Set(ids);
+  const ordered = [...review.value];
+  const moving = ordered.filter((item) => selectedSet.has(item.id));
+  if (!moving.length) return;
+  const targetRow = visibleReview.value[targetVisibleIdx];
+  const remaining = ordered.filter((item) => !selectedSet.has(item.id));
+  let insertAt = remaining.length;
+  if (targetRow) {
+    if (selectedSet.has(targetRow.id)) {
+      const firstOrig = ordered.findIndex((item) => item.id === targetRow.id);
+      let beforeCount = 0;
+      for (let i = 0; i < firstOrig; i++) {
+        if (!selectedSet.has(ordered[i].id)) beforeCount++;
+      }
+      insertAt = beforeCount;
+    } else {
+      const destOrig = ordered.findIndex((item) => item.id === targetRow.id);
+      const firstSelectedOrig = ordered.findIndex((item) => selectedSet.has(item.id));
+      const idxInRemaining = remaining.findIndex((item) => item.id === targetRow.id);
+      insertAt = destOrig > firstSelectedOrig ? idxInRemaining + 1 : idxInRemaining;
+    }
+  }
+  insertAt = Math.max(0, Math.min(remaining.length, insertAt));
+  remaining.splice(insertAt, 0, ...moving);
+  let index = 0;
+  draft.value.items = draft.value.items.map((item: any) =>
+    item.section === "review" ? remaining[index++] : item,
+  );
+  reviewOrderNotice.value = `已将选中的 ${moving.length} 项上期任务整体移至第 ${insertAt + 1} 项`;
+}
+function moveSelectedReviewToEdge(edge: "top" | "bottom") {
+  if (!selectedReviewIds.value.length) return;
+  const selectedSet = new Set(selectedReviewIds.value);
+  const ordered = [...review.value];
+  const moving = ordered.filter((item) => selectedSet.has(item.id));
+  const remaining = ordered.filter((item) => !selectedSet.has(item.id));
+  const next = edge === "top" ? [...moving, ...remaining] : [...remaining, ...moving];
+  let index = 0;
+  draft.value.items = draft.value.items.map((item: any) =>
+    item.section === "review" ? next[index++] : item,
+  );
+  reviewOrderNotice.value = `已将选中的 ${moving.length} 项上期任务整体移至${edge === "top" ? "顶部" : "底部"}`;
+}
+
+const arrBatchMode = ref(false);
+const selectedArrIds = ref<string[]>([]);
+const lastSelectedArrIdx = ref<number | null>(null);
+
+function toggleArrBatchMode() {
+  arrBatchMode.value = !arrBatchMode.value;
+  if (!arrBatchMode.value) {
+    selectedArrIds.value = [];
+    lastSelectedArrIdx.value = null;
+  }
+}
+function toggleArrSelect(id: string, idx: number, event?: MouseEvent) {
+  const cur = new Set(selectedArrIds.value);
+  if (event?.shiftKey && lastSelectedArrIdx.value !== null) {
+    const start = Math.min(lastSelectedArrIdx.value, idx);
+    const end = Math.max(lastSelectedArrIdx.value, idx);
+    for (let k = start; k <= end; k++) {
+      const row = visibleArrangements.value[k];
+      if (row) cur.add(row.id);
+    }
+  } else if (cur.has(id)) {
+    cur.delete(id);
+  } else {
+    cur.add(id);
+  }
+  selectedArrIds.value = Array.from(cur);
+  lastSelectedArrIdx.value = idx;
+}
+function reorderArrBlock(draggedId: string, targetIdx: number) {
+  if (!editable.value || selectedVersion.value || loading.value) return;
+  const ordered = [...arrangements.value];
+  const dragged = ordered.find((item) => item.id === draggedId);
+  if (!dragged) return;
+  const isExt = isUnfinishedExtension(dragged);
+  const sameGroupSelected = new Set(
+    selectedArrIds.value.filter((id) => {
+      const row = ordered.find((x) => x.id === id);
+      return row && isUnfinishedExtension(row) === isExt;
+    }),
+  );
+  sameGroupSelected.add(draggedId);
+  const groupIndices = ordered
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ item }) => isUnfinishedExtension(item) === isExt);
+  if (!groupIndices.length) return;
+  const clampedTarget = Math.max(
+    groupIndices[0].idx,
+    Math.min(groupIndices[groupIndices.length - 1].idx, targetIdx),
+  );
+  const targetRow = ordered[clampedTarget];
+  const moving = ordered.filter((item) => sameGroupSelected.has(item.id));
+  const remaining = ordered.filter((item) => !sameGroupSelected.has(item.id));
+  let insertAt = remaining.length;
+  if (targetRow && !sameGroupSelected.has(targetRow.id)) {
+    const firstSelectedOrig = ordered.findIndex((item) => sameGroupSelected.has(item.id));
+    const idxInRem = remaining.findIndex((item) => item.id === targetRow.id);
+    insertAt = clampedTarget > firstSelectedOrig ? idxInRem + 1 : idxInRem;
+  } else if (targetRow) {
+    let beforeCount = 0;
+    for (let i = 0; i < clampedTarget; i++) {
+      if (!sameGroupSelected.has(ordered[i].id)) beforeCount++;
+    }
+    insertAt = beforeCount;
+  }
+  insertAt = Math.max(0, Math.min(remaining.length, insertAt));
+  remaining.splice(insertAt, 0, ...moving);
+  let index = 0;
+  draft.value.items = draft.value.items.map((item: any) =>
+    item.section === "new" && !item.source?.hide_in_deployment
+      ? remaining[index++]
+      : item,
+  );
+  taskOrderNotice.value = `已将选中的 ${moving.length} 项任务整体移动`;
+}
+function moveSelectedArrToEdge(edge: "top" | "bottom") {
+  if (!selectedArrIds.value.length) return;
+  const ordered = [...arrangements.value];
+  const first = ordered.find((x) => selectedArrIds.value.includes(x.id));
+  if (!first) return;
+  const isExt = isUnfinishedExtension(first);
+  const sameGroupSelected = new Set(
+    selectedArrIds.value.filter((id) => {
+      const row = ordered.find((x) => x.id === id);
+      return row && isUnfinishedExtension(row) === isExt;
+    }),
+  );
+  const groupItems = ordered.filter((item) => isUnfinishedExtension(item) === isExt);
+  const moving = groupItems.filter((item) => sameGroupSelected.has(item.id));
+  const rest = groupItems.filter((item) => !sameGroupSelected.has(item.id));
+  const nextGroup = edge === "top" ? [...moving, ...rest] : [...rest, ...moving];
+  let gIdx = 0;
+  const nextOrdered = ordered.map((item) =>
+    isUnfinishedExtension(item) === isExt ? nextGroup[gIdx++] : item,
+  );
+  let index = 0;
+  draft.value.items = draft.value.items.map((item: any) =>
+    item.section === "new" && !item.source?.hide_in_deployment
+      ? nextOrdered[index++]
+      : item,
+  );
+  taskOrderNotice.value = `已将选中的 ${moving.length} 项任务整体移至同组${edge === "top" ? "顶部" : "底部"}`;
+}
+
 const reviewBody = ref<HTMLTableSectionElement | null>(null);
 const reviewOrderNotice = ref("");
 function reorderReview(id: string, target: number) {
@@ -878,12 +1638,16 @@ watch(
       delayOnTouchOnly: true,
       touchStartThreshold: 4,
       fallbackTolerance: 4,
-      scrollSensitivity: 70,
-      scrollSpeed: 12,
+      scroll: true,
+      bubbleScroll: true,
+      scrollSensitivity: 140,
+      scrollSpeed: 18,
       onStart(event) {
         originalNextSibling = event.item.nextSibling;
+        startDragAutoScroll(body);
       },
       onEnd(event) {
+        stopDragAutoScroll();
         const { item, oldDraggableIndex: from, newDraggableIndex: to } = event;
         if (from === undefined || to === undefined || from === to) return;
         // Restore the DOM so Vue moves each keyed row with its own inputs.
@@ -893,10 +1657,19 @@ watch(
         );
         originalNextSibling = null;
         const id = item.dataset.reviewId;
-        if (id) reorderReview(id, to);
+        if (id) {
+          if (reviewBatchMode.value && selectedReviewIds.value.length > 1 && selectedReviewIds.value.includes(id)) {
+            reorderReviewBlock(selectedReviewIds.value, to);
+          } else {
+            reorderReview(id, to);
+          }
+        }
       },
     });
-    onCleanup(() => sorter.destroy());
+    onCleanup(() => {
+      stopDragAutoScroll();
+      sorter.destroy();
+    });
   },
   { flush: "post" },
 );
@@ -925,12 +1698,16 @@ function reorderArrangement(id: string, target: number) {
     Math.min(group[group.length - 1].index, target),
   );
   if (current === target) return;
+  const fromNumber = arrangementNumbers.value.get(ordered[current].id);
+  const toNumber = arrangementNumbers.value.get(ordered[target].id);
   ordered.splice(target, 0, ordered.splice(current, 1)[0]);
   let index = 0;
   draft.value.items = items.map((item) =>
-    item.section === "new" ? ordered[index++] : item,
+    item.section === "new" && !item.source?.hide_in_deployment
+      ? ordered[index++]
+      : item,
   );
-  taskOrderNotice.value = `已将第${current + 1}项任务移至第${target + 1}项`;
+  taskOrderNotice.value = `已将第${fromNumber}项任务移至第${toNumber}项`;
 }
 function orderByKeyboard(event: KeyboardEvent, id: string) {
   if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
@@ -956,10 +1733,13 @@ watch(
       delayOnTouchOnly: true,
       touchStartThreshold: 4,
       fallbackTolerance: 4,
-      scrollSensitivity: 70,
-      scrollSpeed: 12,
+      scroll: true,
+      bubbleScroll: true,
+      scrollSensitivity: 140,
+      scrollSpeed: 18,
       onStart(event) {
         originalNextSibling = event.item.nextSibling;
+        startDragAutoScroll(body);
       },
       onMove(event) {
         const moved = arrangements.value.find(
@@ -975,6 +1755,7 @@ watch(
         );
       },
       onEnd(event) {
+        stopDragAutoScroll();
         const { item, oldDraggableIndex: from, newDraggableIndex: to } = event;
         if (from === undefined || to === undefined || from === to) return;
         // Restore the DOM before updating Vue's keyed rows, so task inputs stay
@@ -985,7 +1766,13 @@ watch(
         );
         originalNextSibling = null;
         const id = item.dataset.arrangementId;
-        if (id) reorderArrangement(id, to);
+        if (id) {
+          if (arrBatchMode.value && selectedArrIds.value.length > 1 && selectedArrIds.value.includes(id)) {
+            reorderArrBlock(id, to);
+          } else {
+            reorderArrangement(id, to);
+          }
+        }
       },
     });
     onCleanup(() => sorter.destroy());
@@ -1035,9 +1822,11 @@ const minuteAutosave = setInterval(() => {
   void save(false);
 }, 60_000);
 async function load(background = false) {
+  confirmedRosterClear.value = false;
   reviewSortOpen.value = false;
   reviewResultsRequired.value = false;
   const generation = ++pageGeneration;
+  previewPreparing.value = false;
   extension.value = null;
   ownerAssessment.value = null;
   carrying.value = false;
@@ -1106,6 +1895,8 @@ async function load(background = false) {
         recipient_ids: [],
         cc_ids: [],
         cc_emails: [],
+        direct_task_ids: [],
+        direct_task_excluded_ids: [],
       };
     } else {
       const result = await api("/meetings/" + routeId, "GET", undefined, {
@@ -1125,11 +1916,17 @@ async function load(background = false) {
       );
       draft.value.reviewer_id = null;
       draft.value.cc_emails ||= [];
+      draft.value.direct_task_ids ||= [];
+      draft.value.direct_task_excluded_ids ||= [];
       if (meeting.value.published_version && !editing.value)
         selectedVersion.value = meeting.value.published_version;
     }
+    const syncedLiveCount = syncLiveReviewTaskStates();
     previousRecipientAttendees = attendeeRecipientIds(draft.value);
-    dirty.value = false;
+    dirty.value = syncedLiveCount > 0;
+    if (syncedLiveCount > 0 && !background) {
+      ElMessage.info("已根据最新日期及任务审批/凭证状态自动同步完成结果与备注");
+    }
     saveError.value = "";
     // Hosts and task owners can be any active employee, including people outside the
     // normal directory scope. Load the editor roster before editing tasks.
@@ -1244,6 +2041,10 @@ async function persistDraft(manual: boolean, generation: number) {
       ? await api("/meetings/" + meetingId, "PUT", {
           expected_version: expectedVersion,
           draft: data,
+          confirm_clear_attendees:
+            confirmedRosterClear.value &&
+            !data.attendee_ids?.length &&
+            !data.online_attendee_ids?.length,
         })
       : await api("/meetings", "POST", data);
     if (
@@ -1265,6 +2066,7 @@ async function persistDraft(manual: boolean, generation: number) {
         (state.me.is_admin || state.me.id === result.host_id),
     };
     dirty.value = JSON.stringify(data) !== JSON.stringify(draft.value);
+    confirmedRosterClear.value = false;
     if (routeId === "new") {
       createdRouteId = result.id;
       try {
@@ -1590,7 +2392,284 @@ async function removeMeeting() {
     },
   );
 }
+const directPickerOpen = ref(false);
+const directPickerLoading = ref(false);
+const directCandidates = ref<any[]>([]);
+const directPickerSearch = ref("");
+const directPickerSelectedIds = ref<string[]>([]);
+
+const displayedDirectTasks = computed<any[]>(() => {
+  const version =
+    selectedVersion.value ||
+    (!editing.value && meeting.value?.published_version);
+  if (version) {
+    return show.value?.direct_tasks || [];
+  }
+  return meeting.value?.direct_tasks || [];
+});
+
+const canReviewDirect = computed(() => !readOnlyView.value && allowedMeeting("assess") && !draft.value?.history_backfill && !meeting.value?.historical && !meeting.value?.published_version);
+const directRows = computed(() => displayedDirectTasks.value.map(row => {
+  const id = row.id || row.task_id;
+  const r = !readOnlyView.value && !meeting.value?.published_version ? draft.value?.direct_task_reviews?.[id] : undefined;
+  const stale = r && (r.task_version !== row.task_version || r.original_status !== row.status || (r.request_id || null) !== (row.request_id || null));
+  return {...row,id,task_id:id,stale,result:r?.status || row.status,nextDate:r?.postponed_due_date || row.postponed_due_date,note:r?.notes ?? row.notes ?? ""};
+}));
+const visibleDirect = computed(() => directRows.value.filter(r => ["领导直派",r.content,r.requirements,r.code,r.issuer_name,...(r.owner_names || [])].join(" ").toLowerCase().includes(reviewSearch.value.trim().toLowerCase())));
+const missingDirect = computed(() => {
+  if (!canReviewDirect.value) return [];
+  const current = new Set(directRows.value.map(row => row.id));
+  return [...new Set<string>([...Object.keys(draft.value?.direct_task_reviews || {}),...(draft.value?.direct_task_ids || [])])].filter(id => !current.has(id));
+});
+const filteredDirectCandidates = computed(() => {
+  const q = directPickerSearch.value.trim().toLowerCase();
+  if (!q) return directCandidates.value;
+  return directCandidates.value.filter((c: any) => {
+    const hay = [
+      c.content,
+      c.code,
+      c.issuer_name,
+      ...(c.owner_names || []),
+      c.series_name,
+      ...(c.linked_meetings || []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+});
+
+async function openDirectPicker() {
+  if (!meeting.value?.id) {
+    const ok = await save(false);
+    if (!ok || !meeting.value?.id) {
+      ElMessage.warning("请先填写会议名称并保存草稿后再关联直派任务");
+      return;
+    }
+  }
+  directPickerOpen.value = true;
+  directPickerLoading.value = true;
+  directPickerSearch.value = "";
+  try {
+    const res = await api(
+      `/meetings/${meeting.value.id}/direct-tasks/candidates`,
+    );
+    directCandidates.value = res.tasks || res.items || [];
+    directPickerSelectedIds.value = displayedDirectTasks.value.map(
+      (t: any) => t.task_id,
+    );
+  } catch (e: any) {
+    ElMessage.error(chineseError(e, "加载直派任务失败"));
+    directPickerOpen.value = false;
+  } finally {
+    directPickerLoading.value = false;
+  }
+}
+
+function toggleDirectCandidate(taskId: string) {
+  const idx = directPickerSelectedIds.value.indexOf(taskId);
+  if (idx >= 0) {
+    directPickerSelectedIds.value.splice(idx, 1);
+  } else {
+    directPickerSelectedIds.value.push(taskId);
+  }
+}
+
+async function confirmDirectPicker() {
+  if (!draft.value) return;
+  const selectedSet = new Set(directPickerSelectedIds.value);
+  for (const id of Object.keys(draft.value.direct_task_reviews || {})) {
+    if (!selectedSet.has(id)) delete draft.value.direct_task_reviews[id];
+  }
+  const autoMatchedIds = new Set(
+    [...directCandidates.value,...displayedDirectTasks.value]
+      .filter((c: any) => c.auto_matched)
+      .map((c: any) => c.task_id),
+  );
+  draft.value.direct_task_ids = directPickerSelectedIds.value.filter(
+    (id) => !autoMatchedIds.has(id),
+  );
+  draft.value.direct_task_excluded_ids = [...autoMatchedIds].filter(
+    (id) => !selectedSet.has(id),
+  );
+  dirty.value = true;
+  directPickerOpen.value = false;
+  const ok = await save(false);
+  if (ok) ElMessage.success("已更新关联的领导直接派发任务");
+}
+
+async function removeDirectTask(item: any) {
+  if (!draft.value) return;
+  const tid = item.task_id;
+  if (draft.value.direct_task_reviews) delete draft.value.direct_task_reviews[tid];
+  draft.value.direct_task_ids = (draft.value.direct_task_ids || []).filter(
+    (id: string) => id !== tid,
+  );
+  if (item.auto_matched) {
+    const excluded = new Set<string>(draft.value.direct_task_excluded_ids || []);
+    excluded.add(tid);
+    draft.value.direct_task_excluded_ids = [...excluded];
+  }
+  if (meeting.value?.direct_tasks) {
+    meeting.value.direct_tasks = meeting.value.direct_tasks.filter(
+      (t: any) => t.task_id !== tid,
+    );
+  }
+  dirty.value = true;
+  await save(false);
+}
+
+const duplicateDialogOpen = ref(false);
+const duplicateWarnings = ref<any[]>([]);
+const duplicatePendingAction = ref<(() => Promise<void>) | null>(null);
+const inlineDuplicateHints = ref<Record<string, any>>({});
+
+function dupStorageKey() {
+  return meeting.value?.id ? `meeting-dup-ack:${meeting.value.id}` : "";
+}
+function loadAcknowledgedDuplicates(): Set<string> {
+  const sk = dupStorageKey();
+  if (!sk) return new Set();
+  try {
+    const raw = localStorage.getItem(sk);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+}
+function saveAcknowledgedDuplicates(keys: Set<string>) {
+  const sk = dupStorageKey();
+  if (!sk) return;
+  try {
+    localStorage.setItem(sk, JSON.stringify(Array.from(keys).slice(-200)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+function dupAckKey(itemId: string, content: string) {
+  return `${itemId}::${(content || "").trim()}`;
+}
+
+async function checkSingleDuplicate(item: any) {
+  if (
+    !editable.value ||
+    selectedVersion.value ||
+    contentLocked(item) ||
+    !meeting.value?.id
+  )
+    return;
+  const text = (item?.content || "").trim();
+  if (text.length < 4) {
+    if (inlineDuplicateHints.value[item.id]) {
+      const next = { ...inlineDuplicateHints.value };
+      delete next[item.id];
+      inlineDuplicateHints.value = next;
+    }
+    return;
+  }
+  const acked = loadAcknowledgedDuplicates();
+  if (acked.has(dupAckKey(item.id, text))) {
+    if (inlineDuplicateHints.value[item.id]) {
+      const next = { ...inlineDuplicateHints.value };
+      delete next[item.id];
+      inlineDuplicateHints.value = next;
+    }
+    return;
+  }
+  try {
+    const res = await api(
+      `/meetings/${meeting.value.id}/check-duplicate-tasks`,
+      "POST",
+      {
+        items: [{ id: item.id, content: text, task_id: item.task_id || null }],
+        threshold: 0.9,
+      },
+    );
+    const hit = res?.duplicates?.[0]?.matches?.[0];
+    if (hit) {
+      inlineDuplicateHints.value = { ...inlineDuplicateHints.value, [item.id]: hit };
+    } else if (inlineDuplicateHints.value[item.id]) {
+      const next = { ...inlineDuplicateHints.value };
+      delete next[item.id];
+      inlineDuplicateHints.value = next;
+    }
+  } catch {
+    // Non-blocking inline reminder.
+  }
+}
+
+async function checkBatchDuplicates(
+  peopleReady: Promise<boolean>,
+): Promise<boolean> {
+  if (!editable.value || !meeting.value?.id) return true;
+  const generation = pageGeneration;
+  const acked = loadAcknowledgedDuplicates();
+  const items = (draft.value?.items || [])
+    .filter(
+      (row: any) =>
+        row.section === "new" &&
+        !contentLocked(row) &&
+        (row.content || "").trim().length >= 4 &&
+        !acked.has(dupAckKey(row.id, row.content || "")),
+    )
+    .map((row: any) => ({
+      id: row.id,
+      content: (row.content || "").trim(),
+      task_id: row.task_id || null,
+    }));
+  if (!items.length) return true;
+  try {
+    const res = await api(
+      `/meetings/${meeting.value.id}/check-duplicate-tasks`,
+      "POST",
+      { items, threshold: 0.9 },
+    );
+    if (!(await peopleReady)) return false;
+    if (generation !== pageGeneration) return false;
+    if (res?.duplicates?.length) {
+      duplicateWarnings.value = res.duplicates;
+      duplicatePendingAction.value = async () => {
+        await openPreview();
+      };
+      duplicateDialogOpen.value = true;
+      return false;
+    }
+  } catch {
+    // Non-blocking reminder.
+  }
+  return true;
+}
+
+async function confirmKeepDuplicates() {
+  const acked = loadAcknowledgedDuplicates();
+  const nextHints = { ...inlineDuplicateHints.value };
+  for (const d of duplicateWarnings.value) {
+    acked.add(dupAckKey(d.item_id, d.content || ""));
+    delete nextHints[d.item_id];
+  }
+  saveAcknowledgedDuplicates(acked);
+  inlineDuplicateHints.value = nextHints;
+  const nextAction = duplicatePendingAction.value;
+  duplicatePendingAction.value = null;
+  duplicateDialogOpen.value = false;
+  if (nextAction) {
+    await nextAction();
+  }
+}
+
 async function openPreview() {
+  if (previewPreparing.value) return;
+  const generation = pageGeneration;
+  previewPreparing.value = true;
+  try {
+    await preparePreview();
+  } finally {
+    if (generation === pageGeneration) previewPreparing.value = false;
+  }
+}
+async function preparePreview() {
   if (!allowedMeeting("preview")) return;
   if (!editable.value) {
     preview.value = true;
@@ -1622,7 +2701,14 @@ async function openPreview() {
   }
   reviewResultsRequired.value = true;
   if (missingReviewResults.value.length) {
-    ElMessage.error("请逐项选择上期任务的完成结果后再预览发布");
+    const hasPendingEvidence = missingReviewResults.value.some((item: any) =>
+      isReviewTaskPendingEvidence(item),
+    );
+    ElMessage.error(
+      hasPendingEvidence
+        ? "存在已提交凭证待审批的任务，请先审批或在完成结果中选择最终结果后再预览发布"
+        : "请逐项选择上期任务的完成结果后再预览发布",
+    );
     await nextTick();
     const field = document.getElementById(
       `review-result-${missingReviewResults.value[0].id}`,
@@ -1631,7 +2717,24 @@ async function openPreview() {
     field?.querySelector("input")?.focus({ preventScroll: true });
     return;
   }
-  if (!(await refreshMeetingPeople())) return;
+  const generation = pageGeneration;
+  // Both checks must pass; their read-only requests do not depend on each other.
+  const contentKey = () =>
+    JSON.stringify(
+      draft.value.items.map((row: any) => [row.id, row.content, row.task_id]),
+    );
+  const checkedContent = contentKey();
+  const peopleReady = refreshMeetingPeople();
+  const [peopleRefreshed, duplicatesAccepted] = await Promise.all([
+    peopleReady,
+    checkBatchDuplicates(peopleReady),
+  ]);
+  if (generation !== pageGeneration || !peopleRefreshed || !duplicatesAccepted)
+    return;
+  if (checkedContent !== contentKey()) {
+    ElMessage.warning("任务内容已变化，请重新点击预览");
+    return;
+  }
   recipientsInitialized = true;
   syncRecipients();
   if (await save()) {
@@ -1795,8 +2898,13 @@ async function ensureEditableDraft() {
   }
   return editable.value && !selectedVersion.value;
 }
-function confirmNewMeetingSetup() {
+async function confirmNewMeetingSetup() {
+  const generation = pageGeneration;
   newMeetingSetupOpen.value = false;
+  if (draft.value?.series_id && !(await save(false)) && generation === pageGeneration) {
+    ElMessage.error(saveError.value || "请先检查并保存会议信息");
+    if (!meeting.value?.id) newMeetingSetupOpen.value = true;
+  }
 }
 async function cancelNewMeetingSetup() {
   dirty.value = false;
@@ -1838,13 +2946,41 @@ async function openParticipantsDialog() {
   absenteesDraft.value = draft.value.absentees || "";
   participantDialogVisible.value = true;
 }
-function saveParticipantsDialog() {
-  draft.value.attendee_ids = [
+async function saveParticipantsDialog() {
+  const generation = pageGeneration;
+  const nextAttendees = [
     ...new Set([
       ...participantDraftIds.value,
       ...onlineParticipantDraftIds.value,
     ]),
   ].filter((id) => id !== draft.value.host_id);
+  const clearing =
+    !nextAttendees.length &&
+    !onlineParticipantDraftIds.value.length &&
+    !!(
+      draft.value.attendee_ids?.length ||
+      draft.value.online_attendee_ids?.length
+    );
+  if (clearing) {
+    try {
+      await ElMessageBox.confirm(
+        "这将清空全部参会人员，可能影响会议统计范围。确定清空吗？",
+        "确认清空参会名单",
+        {
+          type: "warning",
+          confirmButtonText: "确认清空",
+          cancelButtonText: "保留名单",
+        },
+      );
+    } catch {
+      return;
+    }
+  }
+  if (generation !== pageGeneration || !participantDialogVisible.value) return;
+  if (clearing) confirmedRosterClear.value = true;
+  else if (nextAttendees.length || onlineParticipantDraftIds.value.length)
+    confirmedRosterClear.value = false;
+  draft.value.attendee_ids = nextAttendees;
   const attending = new Set([draft.value.host_id, ...draft.value.attendee_ids]);
   draft.value.online_attendee_ids = [
     ...new Set(
@@ -1893,7 +3029,7 @@ function extend(item: any) {
     !editable.value ||
     selectedVersion.value ||
     item.section !== "review" ||
-    !["未完成", "部分完成"].includes(item.status) ||
+    !hasUnfinishedOwners(item) ||
     hasExtension(item)
   )
     return;
@@ -1930,6 +3066,10 @@ function reviewStatusChanged(item: any) {
     item.postponed_due_date = publishedPostponement(item) || null;
 }
 function postpone(item: any) {
+  if (isReviewTaskClosed(item)) {
+    ElMessage.warning("该任务已验证通过并关闭，无需更改日期");
+    return;
+  }
   if (
     !editable.value ||
     selectedVersion.value ||
@@ -1946,12 +3086,37 @@ function postpone(item: any) {
     generation: pageGeneration,
   };
 }
-function unavailablePostponementDate(value: Date) {
+function isEarlierCrossMonth(newDate: string, baseDate: string) {
+  return Boolean(
+    newDate && baseDate && newDate.slice(0, 7) < baseDate.slice(0, 7),
+  );
+}
+function warnCrossMonthEarlier(newDate: string, baseDate: string) {
+  const baseMonth = baseDate.slice(0, 7);
+  void ElMessageBox.alert(
+    `绩效统计按月度核算，将原计划日期（${baseDate}）往前跨月修改至 ${newDate} 后，修改后的任务将不会计入绩效统计，因此不允许往前跨月修改。请选择 ${baseMonth} 及之后的日期。`,
+    "跨月往前修改日期提醒",
+    {
+      confirmButtonText: "我知道了",
+      type: "warning",
+    },
+  );
+}
+function onExtensionDateChange() {
+  if (!extension.value) return;
+  extension.value.error = "";
+  if (extension.value.mode !== "postpone" || !extension.value.date) return;
   const item = extensionSource.value;
-  if (extension.value?.mode !== "postpone" || !item) return false;
-  const date = `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
-  const minimum = publishedPostponement(item) || item.due_date;
-  return (minimum && date <= minimum) || date < draft.value.meeting_date;
+  const baseDate = publishedPostponement(item) || item?.due_date || "";
+  if (isEarlierCrossMonth(extension.value.date, baseDate)) {
+    extension.value.error =
+      "不能往前跨月修改日期（修改后的任务将不会计入绩效统计）";
+    warnCrossMonthEarlier(extension.value.date, baseDate);
+  }
+}
+function unavailablePostponementDate(_value: Date) {
+  // 允许选择任意日期，若往前跨月将在选择/确认时弹窗明确提醒并拦截
+  return false;
 }
 function confirmExtension() {
   if (!extension.value) return;
@@ -1963,9 +3128,7 @@ function confirmExtension() {
     item.section !== "review" ||
     !editable.value ||
     selectedVersion.value ||
-    !(isPostponement
-      ? item.status === "未到期"
-      : ["未完成", "部分完成"].includes(item.status)) ||
+    !(isPostponement ? item.status === "未到期" : hasUnfinishedOwners(item)) ||
     hasExtension(item)
   ) {
     extension.value = null;
@@ -1974,18 +3137,28 @@ function confirmExtension() {
   }
   if (!extension.value.date) {
     extension.value.error = isPostponement
-      ? "请选择延期日期"
+      ? "请选择新的计划完成日期"
       : "请选择延续日期";
     return;
   }
   if (isPostponement) {
-    const minimum = publishedPostponement(item) || item.due_date;
-    if (
-      !minimum ||
-      extension.value.date <= minimum ||
-      extension.value.date < draft.value.meeting_date
-    ) {
-      extension.value.error = "延期日期须晚于计划完成日期，且不能早于会议日期";
+    const baseDate = publishedPostponement(item) || item.due_date || "";
+    if (!baseDate) {
+      extension.value.error = "原计划完成日期为空，无法更改日期";
+      return;
+    }
+    if (isEarlierCrossMonth(extension.value.date, baseDate)) {
+      extension.value.error =
+        "不能往前跨月修改日期（修改后的任务将不会计入绩效统计）";
+      warnCrossMonthEarlier(extension.value.date, baseDate);
+      return;
+    }
+    if (extension.value.date === baseDate) {
+      extension.value.error = "新的计划完成日期不能与原计划完成日期相同";
+      return;
+    }
+    if (extension.value.date < draft.value.meeting_date) {
+      extension.value.error = "新的计划完成日期不能早于本次会议日期";
       return;
     }
     item.postponed_due_date = extension.value.date;
@@ -2058,7 +3231,7 @@ onBeforeRouteUpdate((to, from) => {
 });
 </script>
 <template>
-  <div v-loading="loading || cancellingRevision">
+  <div v-loading="loading || cancellingRevision" :class="{ 'meeting-task-fullscreen': taskFullscreen }">
     <NewMeetingSetup
       v-if="newMeetingSetupOpen && draft && !loading"
       :draft="draft"
@@ -2161,6 +3334,7 @@ onBeforeRouteUpdate((to, from) => {
             meeting?.has_draft &&
             allowedMeeting('preview')
           "
+          :loading="previewPreparing"
           @click="run(openPreview)"
           >{{
             allowedMeeting("publish") ? "预览并发布" : "预览任务单"
@@ -2233,20 +3407,44 @@ onBeforeRouteUpdate((to, from) => {
         </span>
       </div>
     </section>
+    <div v-if="taskFullscreen" class="fs-floating-controls">
+      <el-button
+        v-if="editable"
+        size="small"
+        :loading="saving"
+        @click="save()"
+        >保存</el-button
+      >
+      <el-button
+        size="small"
+        type="warning"
+        plain
+        @click="toggleTaskFullscreen"
+        >退出全屏</el-button
+      >
+    </div>
     <div
       v-if="editable"
       ref="saveActions"
       class="actions meeting-save-actions"
+      :style="{ '--meeting-header-height': `${meetingHeaderHeight}px` }"
       role="region"
       aria-label="会议编辑操作"
     >
+      <span v-if="taskFullscreen" class="fs-meeting-title">{{ show?.title || "会议任务单" }}</span>
       <span class="muted small" role="status">{{
         saving ? "正在保存…" : dirty ? "有未保存内容" : meeting ? "已保存" : ""
       }}</span>
+      <el-button
+        :type="taskFullscreen ? 'warning' : 'default'"
+        plain
+        @click="toggleTaskFullscreen"
+      >{{ taskFullscreen ? "退出全屏" : "全屏查看任务" }}</el-button>
       <el-button :loading="saving" @click="save()">保存草稿</el-button>
       <el-button
         v-if="allowedMeeting('preview')"
         type="primary"
+        :loading="previewPreparing"
         @click="run(openPreview)"
         >{{
           allowedMeeting("publish") ? "预览并发布" : "预览任务单"
@@ -2288,6 +3486,7 @@ onBeforeRouteUpdate((to, from) => {
     <article
       v-if="show"
       class="meeting-editor"
+      :style="{ '--meeting-scroll-top': `${addWorkOffset}px` }"
       :class="{ 'meeting-readonly': readOnlyView }"
     >
       <el-form label-position="top">
@@ -2602,7 +3801,9 @@ onBeforeRouteUpdate((to, from) => {
           </section>
         </div>
 
-        <section class="panel document-section meeting-data-card">
+        <section
+          class="panel document-section meeting-data-card meeting-review"
+        >
           <header class="section-card-heading">
             <div class="section-title">
               <span class="section-icon"
@@ -2614,6 +3815,14 @@ onBeforeRouteUpdate((to, from) => {
               v-if="editable && !selectedVersion"
               class="actions review-source-actions"
             >
+              <el-button v-if="canReviewDirect" plain type="primary" @click="openDirectPicker">关联直派任务</el-button>
+              <el-button
+                :type="reviewBatchMode ? 'primary' : 'default'"
+                plain
+                :disabled="carrying || loading || review.length < 2"
+                @click="toggleReviewBatchMode"
+                >{{ reviewBatchMode ? "退出批量拖动" : "批量拖动" }}</el-button
+              >
               <el-button
                 type="primary"
                 plain
@@ -2631,24 +3840,31 @@ onBeforeRouteUpdate((to, from) => {
                 >带入上期任务</el-button
               >
             </div>
-            <el-input
-              v-else
-              v-model="reviewSearch"
-              class="meeting-table-search"
-              clearable
-              placeholder="搜索任务名称、责任人…"
-              aria-label="搜索上期任务"
-            />
+            <div v-else class="actions" style="gap: 8px">
+              <el-button
+                v-if="!taskFullscreen"
+                plain
+                @click="toggleTaskFullscreen"
+                >全屏查看任务</el-button
+              >
+              <el-input
+                v-model="reviewSearch"
+                class="meeting-table-search"
+                clearable
+                placeholder="搜索任务名称、责任人…"
+                aria-label="搜索上期任务"
+              />
+            </div>
           </header>
           <p class="section-note">
-            只有此分区纳入本次达成率。多人共同任务，每位责任人各计一次。主持人、编制人或获授权人员将完成结果设为“已完成”后，发布时即确认任务完成。
+            普通上期任务计入本次会议达成率，领导直派按原直派口径统计，不重复考核。多人共同任务，每位责任人各计一次。主持人、编制人或获授权人员将完成结果设为“已完成”后，发布时即确认任务完成。
           </p>
           <p
             v-if="!readOnlyView"
             id="review-order-help"
             class="section-note task-order-hint"
           >
-            按住序号旁的拖动图标可调整上期任务顺序。
+            按住序号旁的拖动图标可调整上期任务顺序；点击「批量拖动」可勾选多条一起拖动。
             <span class="task-order-notice" role="status">{{
               reviewOrderNotice
             }}</span>
@@ -2661,11 +3877,20 @@ onBeforeRouteUpdate((to, from) => {
           >
             {{ carryMessage }}
           </p>
-          <div class="table-scroll">
-            <table
-              class="minutes-table meeting-review-table"
-              data-mobile-editor="true"
-            >
+          <div v-if="reviewBatchMode && !readOnlyView" class="batch-drag-bar">
+            <span class="batch-drag-info">
+              已选 <strong>{{ selectedReviewIds.length }}</strong> 条 · 勾选多条后按住任意已选行的拖动图标即可整批拖动（支持 Shift 连续多选）
+            </span>
+            <div class="batch-drag-actions">
+              <el-button size="small" :disabled="!selectedReviewIds.length" @click="moveSelectedReviewToEdge('top')">移至顶部</el-button>
+              <el-button size="small" :disabled="!selectedReviewIds.length" @click="moveSelectedReviewToEdge('bottom')">移至底部</el-button>
+              <el-button size="small" :disabled="!selectedReviewIds.length" @click="selectedReviewIds = []">清空</el-button>
+              <el-button size="small" type="primary" plain @click="toggleReviewBatchMode">完成</el-button>
+            </div>
+          </div>
+          <p v-for="id in missingDirect" :key="id" role="alert">直派任务已撤回或不再适用于本次会议。<el-button link type="danger" @click="removeDirectTask({task_id:id})">移除失效关联</el-button></p>
+          <MeetingTableScroll label="上期会议任务">
+            <table class="minutes-table meeting-review-table">
               <thead>
                 <tr>
                   <th>#</th>
@@ -2691,9 +3916,18 @@ onBeforeRouteUpdate((to, from) => {
                   :key="item.id"
                   :id="`work-row-${item.id}`"
                   :data-review-id="item.id"
+                  :class="{ 'is-batch-selected': reviewBatchMode && selectedReviewIds.includes(item.id) }"
                 >
                   <td data-label="序号">
                     <div class="task-order-index">
+                      <input
+                        v-if="reviewBatchMode && !readOnlyView"
+                        type="checkbox"
+                        class="batch-row-checkbox"
+                        :checked="selectedReviewIds.includes(item.id)"
+                        @click.stop="toggleReviewSelect(item.id, Number(i), $event)"
+                        :aria-label="`选择第${Number(i) + 1}项上期任务`"
+                      />
                       <button
                         v-if="!readOnlyView"
                         type="button"
@@ -2729,7 +3963,8 @@ onBeforeRouteUpdate((to, from) => {
                         !selectedVersion &&
                         (item.source?.sheet_import_id ||
                           draft.history_backfill) &&
-                        !item.task_id
+                        !item.task_id &&
+                        !contentLocked(item)
                       "
                       v-model="item.content"
                       type="textarea"
@@ -2794,11 +4029,45 @@ onBeforeRouteUpdate((to, from) => {
                       aria-label="上期责任人"
                       include-inactive
                     />
-                    <span v-else>{{
-                      (item.owner_names || item.owner_ids.map(person)).join(
-                        "、",
-                      )
-                    }}</span>
+                    <div v-else class="review-owner-cell">
+                      <span class="review-owner-names">{{
+                        (item.owner_names || item.owner_ids.map(person)).join(
+                          "、",
+                        )
+                      }}</span>
+                      <button
+                        v-if="
+                          editable &&
+                          !selectedVersion &&
+                          !draft.history_backfill &&
+                          item.task_id &&
+                          !isReviewTaskClosed(item)
+                        "
+                        type="button"
+                        class="review-reassign-icon-btn"
+                        title="转派责任人"
+                        aria-label="转派责任人"
+                        @click.stop="openHandover(item)"
+                      >
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M11.5 2.5L14 5l-2.5 2.5" />
+                          <path d="M2 5h12" />
+                          <path d="M4.5 13.5L2 11l2.5-2.5" />
+                          <path d="M14 11H2" />
+                        </svg>
+                      </button>
+                    </div>
+                    <div
+                      v-if="itemInactiveOwners(item).length"
+                      class="review-inactive-tags"
+                    >
+                      <span
+                        v-for="u in itemInactiveOwners(item)"
+                        :key="u.id"
+                        class="review-inactive-tag"
+                        >{{ u.name }} 已离职</span
+                      >
+                    </div>
                   </td>
                   <td data-label="计划完成时间" class="review-due-date">
                     <div
@@ -2847,7 +4116,11 @@ onBeforeRouteUpdate((to, from) => {
                       v-if="editable && !selectedVersion"
                       :model-value="item.status"
                       :disabled="!allowedMeeting('assess')"
-                      placeholder="请选择"
+                      :placeholder="
+                        isReviewTaskPendingEvidence(item)
+                          ? '已提交凭证'
+                          : '请选择'
+                      "
                       :aria-label="`第${Number(i) + 1}项完成结果（必填）`"
                       @update:model-value="setReviewStatus(item, $event)"
                     >
@@ -2872,6 +4145,27 @@ onBeforeRouteUpdate((to, from) => {
                           : item.status
                       "
                     />
+                    <span
+                      v-if="isReviewTaskPendingEvidence(item)"
+                      class="review-live-badge is-pending"
+                      title="员工已提交完成凭证，待验证人验证"
+                      >已提交凭证 · 待验证人验证</span
+                    >
+                    <span
+                      v-else-if="isReviewTaskApproved(item)"
+                      class="review-live-badge is-approved"
+                      :title="
+                        reviewTaskReq(item)?.opinion
+                          ? '验证意见：' + reviewTaskReq(item).opinion
+                          : '验证人已验证完成'
+                      "
+                      >已验证完成</span
+                    >
+                    <span
+                      v-else-if="isReviewTaskClosed(item)"
+                      class="review-live-badge is-approved"
+                      >任务已关闭</span
+                    >
                     <el-button
                       v-if="item.status === '部分完成'"
                       link
@@ -2905,6 +4199,46 @@ onBeforeRouteUpdate((to, from) => {
                       autosize
                     />
                     <span v-else>{{ item.notes }}</span>
+                    <div
+                      v-if="
+                        reviewTaskReq(item) &&
+                        (isReviewTaskPendingEvidence(item) ||
+                          isReviewTaskApproved(item))
+                      "
+                      class="review-evidence-box"
+                      :class="{
+                        'is-pending': isReviewTaskPendingEvidence(item),
+                      }"
+                    >
+                      <div class="review-evidence-meta">
+                        <span v-if="isReviewTaskPendingEvidence(item)">
+                          验证结果：{{
+                            reviewTaskReq(item).explanation || "已提交完成凭证"
+                          }}
+                        </span>
+                        <span v-else>
+                          验证结果：{{
+                            reviewTaskReq(item).opinion ||
+                            reviewTaskReq(item).explanation ||
+                            "已验证完成"
+                          }}
+                        </span>
+                      </div>
+                      <div
+                        v-if="reviewTaskReq(item).evidences?.length"
+                        class="review-evidence-files"
+                      >
+                        <button
+                          v-for="ev in reviewTaskReq(item).evidences"
+                          :key="ev.id"
+                          type="button"
+                          class="review-evidence-link"
+                          @click="openReviewEvidence(ev)"
+                        >
+                          查看凭证：{{ ev.filename }}
+                        </button>
+                      </div>
+                    </div>
                   </td>
                   <td data-label="操作" v-if="editable">
                     <div class="review-task-actions">
@@ -2924,7 +4258,8 @@ onBeforeRouteUpdate((to, from) => {
                         v-if="
                           item.status === '未到期' &&
                           !selectedVersion &&
-                          !draft.history_backfill
+                          !draft.history_backfill &&
+                          !isReviewTaskClosed(item)
                         "
                         :disabled="!hasExtension(item)"
                         :trigger="['hover', 'focus']"
@@ -2945,7 +4280,7 @@ onBeforeRouteUpdate((to, from) => {
                             type="primary"
                             :disabled="hasExtension(item)"
                             @click="postpone(item)"
-                            >延期</el-button
+                            >更改日期</el-button
                           >
                         </span>
                       </el-tooltip>
@@ -2954,12 +4289,11 @@ onBeforeRouteUpdate((to, from) => {
                         link
                         type="primary"
                         @click="cancelPostponement(item)"
-                        >取消延期</el-button
+                        >取消改期</el-button
                       >
                       <el-button
                         v-if="
-                          ['未完成', '部分完成'].includes(item.status) &&
-                          !draft.history_backfill
+                          hasUnfinishedOwners(item) && !draft.history_backfill
                         "
                         link
                         type="primary"
@@ -2972,7 +4306,7 @@ onBeforeRouteUpdate((to, from) => {
                     </div>
                   </td>
                 </tr>
-                <tr v-if="!visibleReview.length">
+                <tr v-if="!visibleReview.length && !visibleDirect.length">
                   <td colspan="7" class="empty-cell">
                     {{
                       reviewSearch
@@ -2984,9 +4318,12 @@ onBeforeRouteUpdate((to, from) => {
                   </td>
                 </tr>
               </tbody>
+              <DirectReviewRows v-if="visibleDirect.length" :rows="visibleDirect" :draft="draft" :offset="visibleReview.length" :assess="canReviewDirect" :actions="editable" @remove="removeDirectTask" />
             </table>
-          </div>
+          </MeetingTableScroll>
         </section>
+
+
 
         <section class="panel document-section meeting-data-card">
           <header class="section-card-heading">
@@ -3013,9 +4350,13 @@ onBeforeRouteUpdate((to, from) => {
 
         <section
           class="panel document-section meeting-data-card meeting-deployment"
-          :style="{ '--work-heading-top': addWorkOffset + 'px' }"
+          :style="{
+            '--work-heading-top': `${addWorkOffset}px`,
+            '--meeting-scroll-top': `${addWorkOffset + (readOnlyView ? 0 : workHeadingHeight)}px`,
+          }"
         >
           <header
+            ref="workHeading"
             class="section-card-heading meeting-deployment-heading"
             :class="{ 'is-editing': !readOnlyView }"
           >
@@ -3033,9 +4374,18 @@ onBeforeRouteUpdate((to, from) => {
               placeholder="搜索工作内容、责任人…"
               aria-label="搜索本次工作"
             />
-            <el-button v-else type="primary" @click="add"
-              >＋ 新增工作</el-button
-            >
+            <div v-else class="actions" style="gap: 8px">
+              <el-button
+                :type="arrBatchMode ? 'primary' : 'default'"
+                plain
+                :disabled="loading || arrangements.length < 2"
+                @click="toggleArrBatchMode"
+                >{{ arrBatchMode ? "退出批量拖动" : "批量拖动" }}</el-button
+              >
+              <el-button type="primary" @click="add"
+                >＋ 新增工作</el-button
+              >
+            </div>
           </header>
           <p class="section-note">
             本次安排不计入本次达成率。新任务必须填写计划完成时间，草稿可先保存。验证人未填时默认为
@@ -3051,11 +4401,19 @@ onBeforeRouteUpdate((to, from) => {
               taskOrderNotice
             }}</span>
           </p>
-          <div class="table-scroll meeting-work-scroll">
-            <table
-              class="minutes-table meeting-plan-table"
-              data-mobile-editor="true"
-            >
+          <div v-if="arrBatchMode && !readOnlyView" class="batch-drag-bar">
+            <span class="batch-drag-info">
+              已选 <strong>{{ selectedArrIds.length }}</strong> 条 · 勾选多条同组任务后按住任意已选行的拖动图标即可整批拖动（支持 Shift 连续多选）
+            </span>
+            <div class="batch-drag-actions">
+              <el-button size="small" :disabled="!selectedArrIds.length" @click="moveSelectedArrToEdge('top')">移至同组顶部</el-button>
+              <el-button size="small" :disabled="!selectedArrIds.length" @click="moveSelectedArrToEdge('bottom')">移至同组底部</el-button>
+              <el-button size="small" :disabled="!selectedArrIds.length" @click="selectedArrIds = []">清空</el-button>
+              <el-button size="small" type="primary" plain @click="toggleArrBatchMode">完成</el-button>
+            </div>
+          </div>
+          <MeetingTableScroll label="本次会议任务">
+            <table class="minutes-table meeting-plan-table">
               <thead>
                 <tr>
                   <th>#</th>
@@ -3091,14 +4449,23 @@ onBeforeRouteUpdate((to, from) => {
                   <tr
                     :id="`work-row-${item.id}`"
                     :data-arrangement-id="item.id"
+                    :class="{ 'is-batch-selected': arrBatchMode && selectedArrIds.includes(item.id) }"
                   >
                     <td data-label="序号">
                       <div class="task-order-index">
+                        <input
+                          v-if="arrBatchMode && editable && !selectedVersion"
+                          type="checkbox"
+                          class="batch-row-checkbox"
+                          :checked="selectedArrIds.includes(item.id)"
+                          @click.stop="toggleArrSelect(item.id, Number(i), $event)"
+                          :aria-label="`选择第${arrangementNumbers.get(item.id)}项任务`"
+                        />
                         <button
                           v-if="editable && !selectedVersion"
                           type="button"
                           class="task-drag-handle"
-                          :aria-label="`拖动第${Number(i) + 1}项任务调整顺序`"
+                          :aria-label="`拖动第${arrangementNumbers.get(item.id)}项任务调整顺序`"
                           aria-describedby="task-order-help"
                           title="按住拖动调整顺序，也可使用键盘上下方向键"
                           @keydown="orderByKeyboard($event, item.id)"
@@ -3118,19 +4485,41 @@ onBeforeRouteUpdate((to, from) => {
                             />
                           </svg>
                         </button>
-                        <span>{{ Number(i) + 1 }}</span>
+                        <span>{{ arrangementNumbers.get(item.id) }}</span>
                       </div>
                     </td>
                     <td data-label="工作内容及要求" class="content-cell">
                       <el-input
                         v-if="editable && !selectedVersion"
                         :model-value="mergedWorkContent(item)"
+                        :readonly="contentLocked(item)"
+                        :aria-describedby="
+                          contentLocked(item)
+                            ? `content-lock-${item.id}`
+                            : undefined
+                        "
                         @update:model-value="updateWorkContent(item, $event)"
+                        @blur="checkSingleDuplicate(item)"
                         type="textarea"
                         autosize
                         aria-label="工作内容及要求"
                       />
                       <p v-else>{{ mergedWorkContent(item) }}</p>
+                      <p
+                        v-if="editable && !selectedVersion && inlineDuplicateHints[item.id]"
+                        class="dup-inline-hint"
+                      >
+                        提示：与「{{ inlineDuplicateHints[item.id].meeting_title }}（{{ inlineDuplicateHints[item.id].meeting_date || "未知日期" }}）」任务高度重复（相似度 {{ inlineDuplicateHints[item.id].similarity }}%）
+                      </p>
+                      <p
+                        v-if="
+                          editable && !selectedVersion && contentLocked(item)
+                        "
+                        :id="`content-lock-${item.id}`"
+                        class="muted"
+                      >
+                        未完成事项延续后，工作内容及要求不可修改；补充说明请填写备注。
+                      </p>
                       <HistoricalTaskLink
                         v-if="show.history_backfill"
                         :item="item"
@@ -3266,7 +4655,7 @@ onBeforeRouteUpdate((to, from) => {
                 </tr>
               </tbody>
             </table>
-          </div>
+          </MeetingTableScroll>
         </section>
 
         <section class="panel meeting-signoff-card">
@@ -3470,17 +4859,21 @@ onBeforeRouteUpdate((to, from) => {
     <el-dialog
       v-model="reviewSortOpen"
       title="一键排序"
-      width="min(440px, 94vw)"
+      width="min(500px, 94vw)"
     >
       <el-form label-position="top" @submit.prevent="sortReview">
-        <el-form-item label="是否按责任人分类？">
+        <el-form-item label="请选择排序方式：">
           <el-radio-group v-model="reviewSortMode" class="review-sort-options">
             <el-radio value="owners">按责任人分类</el-radio>
             <el-radio value="result">按完成结果排序</el-radio>
+            <el-radio value="due_date">按日期排序</el-radio>
           </el-radio-group>
         </el-form-item>
         <p v-if="reviewSortMode === 'owners'" class="muted small">
           已集中排列的历史事项保留原顺序；分散事项按责任人归组，共同负责的任务只展示一次。
+        </p>
+        <p v-else-if="reviewSortMode === 'due_date'" class="muted small">
+          按计划完成时间从近到远排序：已到期和快到期的排在上面，未到期的排在下面，未填日期的排在最后。
         </p>
         <p v-else class="muted small">
           已完成 → 部分完成 → 未完成 → 未到期 → 不统计 →
@@ -3506,7 +4899,7 @@ onBeforeRouteUpdate((to, from) => {
     />
     <el-dialog
       :model-value="!!extension"
-      :title="extension?.mode === 'postpone' ? '任务延期' : '延续安排'"
+      :title="extension?.mode === 'postpone' ? '更改计划完成日期' : '延续安排'"
       width="min(460px, 94vw)"
       @close="extension = null"
     >
@@ -3515,9 +4908,14 @@ onBeforeRouteUpdate((to, from) => {
         <p class="muted small">
           原计划完成日期：{{ extensionSource?.due_date || "未设置" }}
         </p>
+        <p v-if="extension.mode === 'postpone'" class="muted small" style="margin-top: -6px">
+          可往后顺延，也可在本月内往前调整（不可往前跨月，且不早于本次会议日期）。
+        </p>
         <el-form label-position="top">
           <el-form-item
-            :label="extension.mode === 'postpone' ? '延期日期' : '延续日期'"
+            :label="
+              extension.mode === 'postpone' ? '新的计划完成日期' : '延续日期'
+            "
             required
             :error="extension.error"
           >
@@ -3528,12 +4926,12 @@ onBeforeRouteUpdate((to, from) => {
               placeholder="请选择新的计划完成日期"
               :clearable="false"
               :aria-label="
-                extension.mode === 'postpone' ? '延期日期' : '延续日期'
+                extension.mode === 'postpone' ? '新的计划完成日期' : '延续日期'
               "
               :disabled-date="unavailablePostponementDate"
               aria-required="true"
               style="width: 100%"
-              @change="extension.error = ''"
+              @change="onExtensionDateChange"
             />
           </el-form-item>
         </el-form>
@@ -3541,7 +4939,7 @@ onBeforeRouteUpdate((to, from) => {
       <template #footer>
         <el-button @click="extension = null">取消</el-button>
         <el-button type="primary" @click="confirmExtension">{{
-          extension?.mode === "postpone" ? "确认延期" : "确认延续"
+          extension?.mode === "postpone" ? "确认更改" : "确认延续"
         }}</el-button>
       </template>
     </el-dialog>
@@ -3740,7 +5138,7 @@ onBeforeRouteUpdate((to, from) => {
           draft.meeting_date
         }}</el-descriptions-item
         ><el-descriptions-item label="回顾事项">{{
-          review.length
+          review.length + displayedDirectTasks.length
         }}</el-descriptions-item
         ><el-descriptions-item label="本次安排">{{
           arrangements.length
@@ -3748,7 +5146,7 @@ onBeforeRouteUpdate((to, from) => {
       >
       <section class="section-body" v-loading="previewLoading">
         <div class="filter-row">
-          <el-button @click="run(refreshPreview)">刷新 PDF 预览</el-button
+          <el-button @click="run(refreshPreview)">刷新纪要预览</el-button
           ><el-button v-if="allowedFile('download')" @click="run(previewTasks)"
             >下载草稿任务单（Excel）</el-button
           >
@@ -3759,6 +5157,7 @@ onBeforeRouteUpdate((to, from) => {
           :filename="draft.title + '.pdf'"
           :allow-copy="allowedFile('copy')"
           :allow-download="allowedFile('download')"
+          continuous
         />
         <el-alert
           v-else-if="previewError"
@@ -3900,6 +5299,262 @@ onBeforeRouteUpdate((to, from) => {
       >
     </el-dialog>
   </div>
+
+  <el-dialog
+    v-model="evidencePreview.open"
+    width="min(960px, 94vw)"
+    top="4vh"
+    destroy-on-close
+    class="evidence-preview-dialog"
+    @closed="closeEvidencePreview"
+  >
+    <template #header>
+      <div class="evidence-preview-header">
+        <span class="evidence-preview-title" :title="evidencePreview.filename">
+          凭证预览：{{ evidencePreview.filename }}
+        </span>
+        <el-button type="primary" size="small" @click="downloadCurrentEvidence">
+          下载原文件
+        </el-button>
+      </div>
+    </template>
+    <div class="evidence-preview-body" v-loading="evidencePreview.loading">
+      <div
+        v-if="!evidencePreview.loading && evidencePreview.error"
+        class="evidence-preview-empty"
+      >
+        <p>{{ evidencePreview.error }}</p>
+        <el-button type="primary" @click="downloadCurrentEvidence">
+          下载原文件
+        </el-button>
+      </div>
+      <div
+        v-else-if="evidencePreview.kind === 'image' && evidencePreview.url"
+        class="evidence-preview-image-wrap"
+      >
+        <img
+          :src="evidencePreview.url"
+          :alt="evidencePreview.filename"
+          class="evidence-preview-image"
+          :class="{ 'is-zoomed': evidencePreview.zoomed }"
+          @click="evidencePreview.zoomed = !evidencePreview.zoomed"
+        />
+        <p class="evidence-preview-tip">点击图片可切换原始大小 / 适应窗口</p>
+      </div>
+      <div
+        v-else-if="evidencePreview.kind === 'pdf' && evidencePreview.url"
+        class="evidence-preview-pdf-wrap"
+      >
+        <PdfPreview
+          :src="evidencePreview.url"
+          :filename="evidencePreview.filename"
+          :allow-copy="true"
+          :allow-download="false"
+        />
+      </div>
+      <pre
+        v-else-if="evidencePreview.kind === 'text'"
+        class="evidence-preview-text"
+        >{{ evidencePreview.textContent }}</pre>
+    </div>
+  </el-dialog>
+
+  <el-dialog
+    v-model="handover.open"
+    title="责任人转派"
+    width="500px"
+    destroy-on-close
+  >
+    <div class="handover-dialog-body">
+      <p class="handover-task-title" :title="handover.taskContent">
+        任务内容：{{ handover.taskContent }}
+      </p>
+      <el-form label-position="top">
+        <el-form-item label="原责任人" required>
+          <div
+            v-if="handover.ownerOptions.length === 1"
+            class="handover-single-owner"
+          >
+            <span>{{ handoverFromOption?.name }}</span>
+            <span
+              v-if="handoverFromOption?.inactive"
+              class="review-inactive-tag"
+              >已离职</span
+            >
+          </div>
+          <el-select
+            v-else
+            v-model="handover.fromUserId"
+            placeholder="请选择要转出的原责任人"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="o in handover.ownerOptions"
+              :key="o.id"
+              :label="
+                o.name +
+                (o.inactive
+                  ? state.me?.is_admin
+                    ? '（已离职）'
+                    : '（已离职 · 仅管理员可转派）'
+                  : '')
+              "
+              :value="o.id"
+              :disabled="o.inactive && !state.me?.is_admin"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="新接手人" required>
+          <PeopleSelect
+            v-model="handover.toUserId"
+            :users="handoverCandidates"
+            :restorable-inactive-ids="handoverRestoreIds"
+            search-only
+            placeholder="输入姓名搜索新接手人"
+            aria-label="新接手人"
+          />
+        </el-form-item>
+        <el-form-item
+          v-if="handoverSameOwnerOpenCount > 1 && !restoringHandover"
+        >
+          <el-checkbox v-model="handover.applyAll">
+            同时将本场会议中「{{ handoverFromOption?.name }}」名下的全部
+            {{ handoverSameOwnerOpenCount }} 条未关闭任务一并转派给该接手人
+          </el-checkbox>
+        </el-form-item>
+        <el-form-item label="转派说明（选填）">
+          <el-input
+            v-model="handover.reason"
+            placeholder="选填，默认自动记录离职交接或会议转派说明"
+            maxlength="120"
+          />
+        </el-form-item>
+      </el-form>
+    </div>
+    <template #footer>
+      <el-button
+        v-if="state.me?.is_admin && handover.ownerOptions.length > 1"
+        type="danger"
+        plain
+        :loading="handover.submitting"
+        @click="confirmRemoveOwner"
+        >删除该责任人</el-button
+      >
+      <el-button @click="handover.open = false">取消</el-button>
+      <el-button
+        type="primary"
+        :loading="handover.submitting"
+        @click="confirmHandover"
+        >确认转派</el-button
+      >
+    </template>
+  </el-dialog>
+
+  <el-dialog
+    v-model="duplicateDialogOpen"
+    title="跨会议重复任务提醒"
+    width="680px"
+    :close-on-click-modal="false"
+  >
+    <el-alert
+      type="warning"
+      show-icon
+      :closable="false"
+      title="检测到当前会议新增的任务单与其他会议任务单高度重复（相似度 ≥ 90%），请核对是否重复派发。"
+      style="margin-bottom: 14px"
+    />
+    <div class="dup-warning-list">
+      <div
+        v-for="dup in duplicateWarnings"
+        :key="dup.item_id"
+        class="dup-warning-card"
+      >
+        <div class="dup-current-title">当前填写：{{ dup.content }}</div>
+        <div v-for="(m, idx) in dup.matches" :key="idx" class="dup-match-item">
+          <div class="dup-match-header">
+            <span class="dup-sim-badge">相似度 {{ m.similarity }}%</span>
+            <span class="dup-meeting-name">
+              {{ m.meeting_title }}（{{ m.meeting_date || "未知日期" }}）
+            </span>
+            <span class="dup-task-code">{{ m.task_code }}</span>
+          </div>
+          <div class="dup-match-content">{{ m.content }}</div>
+          <div class="dup-match-meta">
+            <span v-if="m.owner_names?.length"
+              >责任人：{{ m.owner_names.join("、") }}</span
+            >
+            <span v-if="m.due_date">截止日期：{{ m.due_date }}</span>
+            <span>状态：{{ m.status }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <template #footer>
+      <el-button @click="duplicateDialogOpen = false">返回修改</el-button>
+      <el-button type="primary" @click="confirmKeepDuplicates">
+        已知悉，继续保留
+      </el-button>
+    </template>
+  </el-dialog>
+  <el-dialog
+    v-model="directPickerOpen"
+    title="关联领导直接派发任务"
+    width="min(920px, 94vw)"
+    append-to-body
+  >
+    <div v-loading="directPickerLoading" class="direct-picker-body">
+      <div class="direct-picker-toolbar">
+        <el-input
+          v-model="directPickerSearch"
+          clearable
+          placeholder="搜索任务内容、派发人、责任人或会议系列…"
+        />
+        <span class="muted small" style="white-space: nowrap">
+          已选 {{ directPickerSelectedIds.length }} 项
+        </span>
+      </div>
+      <div v-if="!filteredDirectCandidates.length" class="direct-empty-hint">
+        暂无可关联的领导直接派发任务
+      </div>
+      <div v-else class="direct-picker-list">
+        <label
+          v-for="c in filteredDirectCandidates"
+          :key="c.task_id"
+          class="direct-picker-row"
+          :class="{ 'is-selected': directPickerSelectedIds.includes(c.task_id) }"
+          @click.prevent="toggleDirectCandidate(c.task_id)"
+        >
+          <el-checkbox
+            :model-value="directPickerSelectedIds.includes(c.task_id)"
+            @click.stop
+            @change="toggleDirectCandidate(c.task_id)"
+          />
+          <div class="direct-picker-main">
+            <div class="direct-picker-top">
+              <span class="direct-picker-content">{{ c.content }}</span>
+              <StatusTag :value="c.status" />
+            </div>
+            <div class="direct-picker-meta">
+              <span>派发人：{{ c.issuer_name || "—" }}</span>
+              <span>责任人：{{ (c.owner_names || []).join("、") || "—" }}</span>
+              <span>截止：{{ c.due_date || "—" }}</span>
+              <span v-if="c.auto_matched" class="direct-tag-auto">本系列自动同步</span>
+              <span v-else-if="c.series_name" class="direct-tag-series">系列：{{ c.series_name }}</span>
+              <span
+                v-for="(lm, i) in (c.linked_meetings || [])"
+                :key="i"
+                class="direct-tag-linked"
+              >已关联：{{ lm }}</span>
+            </div>
+          </div>
+        </label>
+      </div>
+    </div>
+    <template #footer>
+      <el-button @click="directPickerOpen = false">取消</el-button>
+      <el-button type="primary" @click="confirmDirectPicker">确定关联</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <style scoped>
@@ -4047,9 +5702,12 @@ onBeforeRouteUpdate((to, from) => {
   background: #fff;
   border-bottom: 1px solid var(--line);
 }
+.meeting-review,
 .meeting-deployment {
   overflow: visible;
-  container-type: inline-size;
+}
+.meeting-review-table {
+  min-width: 820px;
 }
 .meeting-plan-table .arrangement-group-heading {
   display: table-row;
@@ -4069,86 +5727,76 @@ onBeforeRouteUpdate((to, from) => {
 .meeting-readonly .work-actions-cell {
   display: none;
 }
-@media (min-width: 768px) {
-  .meeting-work-scroll {
-    overflow: visible;
-  }
-  .meeting-plan-table,
-  .meeting-plan-table thead,
-  .meeting-plan-table tbody {
-    display: block;
-    width: 100%;
-  }
-  .meeting-plan-table {
-    min-width: 1040px;
-  }
-  .meeting-plan-table tr {
-    display: grid;
-    grid-template-columns:
-      54px minmax(220px, 2.6fr) minmax(120px, 1.35fr)
-      144px minmax(108px, 1.2fr) minmax(100px, 1fr) minmax(140px, 1.5fr) 54px;
-    align-items: start;
-    border-bottom: 1px solid var(--line);
-  }
-  .meeting-readonly .meeting-plan-table {
-    min-width: 986px;
-  }
-  .meeting-readonly .meeting-plan-table tr {
-    grid-template-columns:
-      54px minmax(220px, 2.6fr) minmax(120px, 1.35fr)
-      144px minmax(108px, 1.2fr) minmax(100px, 1fr) minmax(140px, 1.5fr);
-  }
-  .meeting-plan-table th,
-  .meeting-plan-table td {
-    min-width: 0;
-    width: auto;
-    padding: 10px 8px;
-    border: 0;
-  }
-  .meeting-plan-table th:nth-child(n) {
-    min-width: 0;
-    width: auto;
-  }
-  .meeting-plan-table thead {
-    position: sticky;
-    top: calc(var(--work-heading-top, 125px) + 52px);
-    z-index: 12;
-    background: #f3f7fe;
-  }
-  .meeting-readonly .meeting-plan-table thead {
-    top: 56px;
-  }
-  .meeting-plan-table .task-order-index {
-    display: flex;
-    gap: 4px;
-    align-items: center;
-  }
-  .meeting-plan-table .task-drag-handle {
-    width: 24px;
-    height: 32px;
-    padding: 0;
-  }
-  .meeting-plan-table .content-cell {
-    min-width: 0;
-    max-width: none;
-  }
-  .meeting-plan-table :deep(.el-select) {
-    min-width: 0;
-  }
-  .meeting-plan-table .empty-cell {
-    grid-column: 1 / -1;
-  }
-  .meeting-plan-table .arrangement-group-heading {
-    display: block;
-  }
-  .meeting-plan-table .arrangement-group-heading td {
-    display: block;
-  }
-  @container (max-width: 1040px) {
-    .meeting-work-scroll {
-      overflow-x: auto;
-    }
-  }
+.meeting-plan-table,
+.meeting-plan-table thead,
+.meeting-plan-table tbody {
+  display: block;
+  width: 100%;
+}
+.meeting-plan-table {
+  min-width: 1060px;
+}
+.meeting-plan-table tr {
+  display: grid;
+  grid-template-columns:
+    54px minmax(220px, 2.6fr) minmax(120px, 1.35fr)
+    144px minmax(108px, 1.2fr) minmax(100px, 1fr) minmax(140px, 1.5fr) 54px;
+  align-items: start;
+  border-bottom: 1px solid var(--line);
+}
+.meeting-readonly .meeting-plan-table {
+  min-width: 1006px;
+}
+.meeting-readonly .meeting-plan-table tr {
+  grid-template-columns:
+    54px minmax(220px, 2.6fr) minmax(120px, 1.35fr)
+    144px minmax(108px, 1.2fr) minmax(100px, 1fr) minmax(140px, 1.5fr);
+}
+.meeting-plan-table th,
+.meeting-plan-table td {
+  min-width: 0;
+  width: auto;
+  padding: 10px 8px;
+  border: 0;
+}
+.meeting-plan-table th:nth-child(n) {
+  min-width: 0;
+  width: auto;
+}
+.meeting-plan-table thead {
+  position: sticky;
+  top: var(--meeting-scroll-top, 68px);
+  z-index: 12;
+  background: #f3f7fe;
+}
+:deep(.meeting-table-body.is-overflowing) .meeting-plan-table thead {
+  position: static;
+}
+.meeting-plan-table .task-order-index {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.meeting-plan-table .task-drag-handle {
+  width: 24px;
+  height: 32px;
+  padding: 0;
+}
+.meeting-plan-table .content-cell {
+  min-width: 0;
+  max-width: none;
+}
+.meeting-plan-table :deep(.el-select) {
+  min-width: 0;
+}
+.meeting-plan-table .empty-cell {
+  grid-column: 1 / -1;
+}
+.meeting-plan-table .arrangement-group-heading {
+  display: block;
+}
+.meeting-plan-table .arrangement-group-heading td {
+  display: block;
 }
 @media (max-width: 767px) {
   .meeting-save-actions {
@@ -4198,63 +5846,497 @@ onBeforeRouteUpdate((to, from) => {
   margin-top: 10px;
   color: var(--el-color-danger);
 }
-@media (max-width: 767px) {
-  .minutes-table[data-mobile-editor] {
-    display: block;
-    min-width: 0;
-    width: 100%;
-    table-layout: auto;
-  }
-  .minutes-table[data-mobile-editor] thead {
-    display: none;
-  }
-  .minutes-table[data-mobile-editor] tbody {
-    display: block;
-    width: 100%;
-  }
-  .minutes-table[data-mobile-editor] tbody > tr {
-    display: block;
-    padding: 16px 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .minutes-table[data-mobile-editor] tbody > tr > td {
-    display: block;
-    width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    border: 0;
-    padding: 8px 12px;
-  }
-  .minutes-table[data-mobile-editor] td[data-label]::before {
-    content: attr(data-label);
-    display: block;
-    margin-bottom: 6px;
-    font-weight: 500;
-    color: var(--el-text-color-regular);
-  }
-  .minutes-table[data-mobile-editor] td[data-label="序号"] {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .minutes-table[data-mobile-editor] td[data-label="序号"]::before {
-    margin: 0;
-  }
-  .minutes-table[data-mobile-editor] :deep(.el-input),
-  .minutes-table[data-mobile-editor] :deep(.el-select),
-  .minutes-table[data-mobile-editor] :deep(.el-date-editor) {
-    width: 100%;
-    max-width: 100%;
-  }
-  .minutes-table[data-mobile-editor] :deep(input),
-  .minutes-table[data-mobile-editor] :deep(textarea) {
-    font-size: 16px;
-  }
-  .minutes-table[data-mobile-editor] .content-cell {
-    max-width: none;
-  }
-  .meeting-readonly .meeting-plan-table .work-actions-cell {
-    display: none;
-  }
+.review-live-badge {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.review-live-badge.is-pending {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fed7aa;
+}
+.review-live-badge.is-approved {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+.review-evidence-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+.review-evidence-box.is-pending {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+.review-evidence-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.review-evidence-link {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: #1677ff;
+  text-decoration: underline;
+  font-size: 12px;
+  text-align: left;
+  word-break: break-all;
+}
+.evidence-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 28px;
+}
+.evidence-preview-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f2937;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.evidence-preview-body {
+  min-height: 260px;
+  max-height: 76vh;
+  overflow: auto;
+}
+.evidence-preview-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: 240px;
+  color: #64748b;
+  text-align: center;
+}
+.evidence-preview-image-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.evidence-preview-image {
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: 6px;
+  cursor: zoom-in;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.08);
+}
+.evidence-preview-image.is-zoomed {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+.evidence-preview-tip {
+  margin: 0;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.evidence-preview-pdf-wrap {
+  width: 100%;
+}
+.evidence-preview-text {
+  margin: 0;
+  padding: 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.review-inactive-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.review-inactive-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fef2f2;
+  color: #dc2626;
+  border: 1px solid #fecaca;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.handover-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.handover-meta,
+.handover-task-title {
+  margin: 0;
+  font-size: 13px;
+  color: #334155;
+  line-height: 1.5;
+}
+.handover-task-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: #64748b;
+}
+.meeting-review td[data-label="责任人"] {
+  min-width: 118px;
+  vertical-align: top;
+}
+.review-owner-cell {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 4px;
+  max-width: 100%;
+}
+.review-owner-names {
+  min-width: 0;
+  word-break: break-word;
+  line-height: 1.5;
+}
+.review-reassign-icon-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: #cbd5e1;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+tr:hover .review-reassign-icon-btn {
+  color: #64748b;
+}
+.review-reassign-icon-btn:hover,
+.review-reassign-icon-btn:focus-visible {
+  color: #2563eb;
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  outline: none;
+}
+.handover-single-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: #1f2937;
+}
+
+.dup-warning-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+.dup-warning-card {
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  border-radius: 8px;
+  padding: 12px;
+}
+.dup-current-title {
+  font-weight: 600;
+  color: #92400e;
+  margin-bottom: 8px;
+  line-height: 1.5;
+}
+.dup-match-item {
+  background: #ffffff;
+  border: 1px solid #f3f4f6;
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-top: 6px;
+}
+.dup-match-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.dup-sim-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #fef2f2;
+  color: #dc2626;
+  font-size: 12px;
+  font-weight: 600;
+}
+.dup-meeting-name {
+  font-weight: 600;
+  color: #1f2937;
+  font-size: 13px;
+}
+.dup-task-code {
+  color: #6b7280;
+  font-size: 12px;
+}
+.dup-match-content {
+  color: #374151;
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 4px;
+}
+.dup-match-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.meeting-task-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: #f5f7fa;
+  overflow-y: auto;
+  padding: 8px 10px 28px;
+}
+.meeting-task-fullscreen .page-heading,
+.meeting-task-fullscreen .meeting-save-actions,
+.meeting-task-fullscreen .meeting-overview-grid,
+.meeting-task-fullscreen .historical-mode-toggle,
+.meeting-task-fullscreen .meeting-signoff-card,
+.meeting-task-fullscreen .panel.toolbar,
+.meeting-task-fullscreen > .panel.section-body,
+.meeting-task-fullscreen .meeting-data-card:not(.meeting-review):not(.meeting-direct-tasks):not(.meeting-deployment),
+.meeting-task-fullscreen .section-note,
+.meeting-task-fullscreen .review-source-actions,
+.meeting-task-fullscreen .meeting-deployment-heading .actions,
+.meeting-task-fullscreen .meeting-deployment-heading > .el-button {
+  display: none !important;
+}
+.meeting-task-fullscreen .section-card-heading {
+  padding: 6px 12px !important;
+  min-height: 0 !important;
+  margin-bottom: 4px !important;
+  position: static !important;
+}
+.meeting-task-fullscreen .section-card-heading h2 {
+  font-size: 14px !important;
+  margin: 0 !important;
+}
+.meeting-task-fullscreen .section-icon {
+  display: none !important;
+}
+.meeting-task-fullscreen .meeting-data-card {
+  padding: 6px 8px 10px !important;
+  margin-bottom: 10px !important;
+}
+.meeting-task-fullscreen .meeting-editor {
+  max-width: none;
+  margin: 0;
+  --meeting-scroll-top: 0px !important;
+}
+.meeting-task-fullscreen .meeting-deployment {
+  --work-heading-top: 0px !important;
+  --meeting-scroll-top: 0px !important;
+}
+.fs-floating-controls {
+  position: fixed;
+  top: 8px;
+  right: 14px;
+  z-index: 1250;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
+  opacity: 0.82;
+  transition: opacity 0.15s ease;
+}
+.fs-floating-controls:hover {
+  opacity: 1;
+}
+.fs-floating-controls .el-button {
+  margin-left: 0 !important;
+}
+.fs-meeting-title {
+  margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+}
+.batch-drag-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  margin: 6px 0 10px;
+  border-radius: 8px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  font-size: 13px;
+  color: #1e40af;
+}
+.batch-drag-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.batch-row-checkbox {
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  accent-color: #2563eb;
+  margin-right: 2px;
+}
+tr.is-batch-selected td {
+  background-color: #eff6ff !important;
+}
+
+.dup-inline-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 4px;
+  padding: 2px 8px;
+}
+
+.direct-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  font-size: 12px;
+  font-weight: 500;
+  margin-left: 8px;
+  white-space: nowrap;
+}
+.direct-task-content {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.direct-empty-hint {
+  padding: 18px 20px;
+  text-align: center;
+  color: #64748b;
+  font-size: 13px;
+}
+.direct-picker-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.direct-picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.direct-picker-list {
+  max-height: 55vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.direct-picker-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.direct-picker-row:hover {
+  border-color: #93c5fd;
+  background: #f8fafc;
+}
+.direct-picker-row.is-selected {
+  border-color: #3b82f6;
+  background: #eff6ff;
+}
+.direct-picker-main {
+  flex: 1;
+  min-width: 0;
+}
+.direct-picker-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.direct-picker-content {
+  font-size: 13.5px;
+  color: #1e293b;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.direct-picker-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 12px;
+  color: #64748b;
+}
+.direct-tag-auto {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #dcfce7;
+  color: #166534;
+}
+.direct-tag-series {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #475569;
+}
+.direct-tag-linked {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #92400e;
 }
 </style>

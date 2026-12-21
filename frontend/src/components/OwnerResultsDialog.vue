@@ -33,9 +33,12 @@ const done = computed(
     owners.value.filter((person: any) => results.value[person.id] === "已完成")
       .length,
 );
+const excluded = computed(
+  () => owners.value.filter((person: any) => results.value[person.id] === "不统计").length,
+);
 function confirm() {
   if (owners.value.some((person: any) => !results.value[person.id])) {
-    error.value = "请为每位责任人选择已完成或未完成";
+    error.value = "请为每位责任人选择完成结果";
     return;
   }
   emit(
@@ -64,13 +67,14 @@ function confirm() {
             :aria-label="`${owner.name}的完成结果`"
             @change="error = ''"
           >
+            <el-radio value="不统计">不统计</el-radio>
             <el-radio value="已完成">已完成</el-radio>
             <el-radio value="未完成">未完成</el-radio>
           </el-radio-group>
         </div>
       </div>
       <p class="owner-result-summary" role="status">
-        已完成 {{ done }} 人／共 {{ owners.length }} 人
+        {{ `已完成 ${done} 人／共 ${owners.length} 人${excluded ? `，不统计 ${excluded} 人` : ""}` }}
       </p>
       <p v-if="error" class="owner-result-error" role="alert">{{ error }}</p>
     </template>

@@ -44,7 +44,9 @@ const meetingScope = ref("regular");
 const primaryReportMode = computed({
   get: () => {
     const view = route.query.view;
-    return view === "regular" || view === "direct" ? view : "performance";
+    return view === "regular" || view === "direct"
+      ? view
+      : "performance";
   },
   set: (view: string) => {
     void router.replace({
@@ -336,8 +338,8 @@ function showDetails(
       aria-label="会议统计范围"
       @change="meetingScopeChanged"
     >
-      <el-radio-button value="regular">全部会议</el-radio-button>
-      <el-radio-button value="senior">中高层会议统计</el-radio-button>
+      <el-radio-button value="regular">全部会议（不参与绩效统计）</el-radio-button>
+      <el-radio-button value="senior">中高层会议统计（参与绩效统计）</el-radio-button>
     </el-radio-group>
     <PeriodFilter @change="changed" />
     <div

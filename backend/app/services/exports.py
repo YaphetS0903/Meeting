@@ -103,6 +103,10 @@ def style_sheet(ws, widths):
 
 
 def xlsx_minutes(snapshot, tasks_only=False):
+    from app.services.meeting_items import minutes_display
+    if snapshot.get('direct_tasks'):
+        snapshot = minutes_display(snapshot,tasks_only)
+        tasks_only = False
     book = Workbook()
     book.remove(book.active)
     sections = (
@@ -119,7 +123,7 @@ def xlsx_minutes(snapshot, tasks_only=False):
         )
         ws.merge_cells("A3:G3")
         text_cell(
-            ws["A3"], name + ("（仅此分区纳入本期考核）" if section == "review" else "（不计本期考核）")
+            ws["A3"], name + ("（领导直派按原直派口径统计）" if section == "review" else "（不计本期考核）")
         )
         for col, val in enumerate(HEADERS, 1):
             text_cell(ws.cell(4, col), val)
@@ -192,6 +196,44 @@ def xlsx_minutes(snapshot, tasks_only=False):
                 cell.font = Font(name="微软雅黑", size=16 if row == 1 else 10, bold=True, color="254B7B")
         ws.row_dimensions[1].height = 36
         ws.row_dimensions[2].height = 34
+        ws.row_dimensions[3].height = 28
+        ws.print_title_rows = "1:4"
+    direct_tasks = snapshot.get("direct_tasks") or []
+    if direct_tasks:
+        ws = book.create_sheet("领导直接派发任务")
+        ws.merge_cells("A1:G1")
+        text_cell(ws["A1"], snapshot["title"])
+        ws.merge_cells("A2:G2")
+        text_cell(ws["A2"], f"日期：{snapshot['meeting_date']}  主持人：{snapshot.get('host_name', '')}")
+        ws.merge_cells("A3:G3")
+        text_cell(ws["A3"], "领导直接派发任务（同步跟踪，独立计入直派绩效，不重复计入会议考核）")
+        d_headers = ["序号", "派发人", "任务内容及要求", "责任人", "计划完成日期", "当前状态", "输出物"]
+        for col, val in enumerate(d_headers, 1):
+            text_cell(ws.cell(4, col), val)
+        for idx, dt in enumerate(direct_tasks, 1):
+            row = ws.max_row + 1
+            content = dt.get("content", "")
+            if dt.get("requirements"):
+                content = f"{content}\n要求：{dt['requirements']}"
+            vals = [
+                str(idx),
+                dt.get("issuer_name", ""),
+                content,
+                "、".join(dt.get("owner_names", [])),
+                dt.get("due_date", ""),
+                dt.get("status", ""),
+                dt.get("deliverable", ""),
+            ]
+            for col, val in enumerate(vals, 1):
+                text_cell(ws.cell(row, col), val)
+            ws.row_dimensions[row].height = 42
+        style_sheet(ws, [7, 14, 48, 19, 18, 14, 28])
+        for row in [1, 3, 4]:
+            for cell in ws[row]:
+                cell.fill = PatternFill("solid", fgColor="E8ECF0" if row == 1 else "DCE8F8")
+                cell.font = Font(name="微软雅黑", size=16 if row == 1 else 10, bold=True, color="254B7B")
+        ws.row_dimensions[1].height = 36
+        ws.row_dimensions[2].height = 30
         ws.row_dimensions[3].height = 28
         ws.print_title_rows = "1:4"
     output = BytesIO()

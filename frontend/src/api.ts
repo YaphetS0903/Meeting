@@ -125,7 +125,8 @@ export async function api(
     mutating,
   );
   if (!res.ok) {
-    const error = await responseError(res, "服务器处理失败", path, method);
+    const fallbackMsg = res.status === 413 ? "文件过大，单个文件不能超过 100 MB" : "服务器处理失败";
+    const error = await responseError(res, fallbackMsg, path, method);
     error.outcomeUnknown = mutating && res.status >= 500;
     throw error;
   }

@@ -125,10 +125,15 @@ def preview_minutes(
     )
     validate_draft(db, draft, user, meeting.historical, previous.snapshot if previous else None, notify=False)
     snapshot = draft.model_dump(mode="json")
-    snapshot["title"] = "【草稿预览】" + snapshot["title"]
+    is_pdf = body.format == "pdf"
+    if not is_pdf:
+        snapshot["title"] = "【草稿预览】" + snapshot["title"]
     from app.services.departments import department_path
 
     snapshot["department_name"] = department_path(db, draft.department_id)
+    from app.services.meeting_direct_tasks import review_snapshot
+
+    snapshot["direct_tasks"] = review_snapshot(db,user,meeting,snapshot)
     for role in ("host", "recorder", "reviewer"):
         identifier = snapshot.get(role + "_id")
         snapshot[role + "_name"] = db.get(User, identifier).name if identifier else ""
@@ -137,7 +142,6 @@ def preview_minutes(
     for item in snapshot["items"]:
         item["owner_names"] = [db.get(User, i).name for i in item["owner_ids"]]
         item["verifier_name"] = db.get(User, item.get("verifier_id") or draft.host_id).name
-    is_pdf = body.format == "pdf"
     content = pdf_minutes(snapshot) if is_pdf else xlsx_minutes(snapshot, body.format == "tasks")
     return Response(
         content,
@@ -277,6 +281,7 @@ def task_suggestions(
 class ReminderConfig(BaseModel):
     enabled: bool = True
     deadline_enabled: bool = True
+    periodic_reports_enabled: bool = True
     daily_enabled: bool = False
     hour: int = Field(default=9, ge=0, le=23)
     before_days: int = Field(default=1, ge=0, le=30)
@@ -307,7 +312,7 @@ def save_reminder_config(
         db.add(SystemSetting(key="reminders", value=value))
     db.flush()
     cancelled = 0
-    if not body.enabled or not body.daily_enabled or not body.deadline_enabled:
+    if not body.enabled or not body.daily_enabled or not body.deadline_enabled or not body.periodic_reports_enabled:
         for event in db.scalars(
             select(OutboxEvent).where(
                 OutboxEvent.channel.in_(["wecom", "email"]),
@@ -383,9 +388,15 @@ def upload(
         ".xls",
         ".docx",
         ".doc",
+        ".pptx",
+        ".ppt",
+        ".rtf",
         ".png",
         ".jpg",
         ".jpeg",
+        ".gif",
+        ".bmp",
+        ".webp",
         ".txt",
         ".csv",
         ".zip",
@@ -393,7 +404,7 @@ def upload(
         raise HTTPException(422, "不支持此附件格式")
     content = file.file.read(get_settings().max_upload_mb * 1024 * 1024 + 1)
     if len(content) > get_settings().max_upload_mb * 1024 * 1024:
-        raise HTTPException(413, "文件过大")
+        raise HTTPException(413, f"文件过大，单个文件不能超过 {get_settings().max_upload_mb} MB")
     key = f"attachments/{uid()}{suffix}"
     target = get_settings().storage_dir / key
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -988,3 +999,257 @@ def activate(
     enqueue_native_todo(db, task, "create", key_suffix="activate")
     audit(db, user, "task.activate_historical", task, after=task_snapshot(db, task), reason=body.reason)
     return {"id": task.id, "code": task.code}
+
+
+import difflib as _difflib
+import re as _re
+
+
+class _DuplicateCheckItem(BaseModel):
+    id: str = ""
+    content: str = ""
+    task_id: str | None = None
+
+
+class _DuplicateCheckRequest(BaseModel):
+    items: list[_DuplicateCheckItem] = Field(default_factory=list, max_length=200)
+    threshold: float = Field(default=0.90, ge=0.5, le=1.0)
+
+
+_DUP_PUNCT_RE = _re.compile(r"[\s\u3000，。、；：！？（）()【】\[\]《》“”‘’\x22\x27.,;:!?\-_—/\\·•]+")
+
+
+def _normalize_dup_text(text: str) -> str:
+    return _DUP_PUNCT_RE.sub("", (text or "").strip().lower())
+
+
+def _dup_similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    la, lb = len(a), len(b)
+    ratio_len = min(la, lb) / max(la, lb)
+    if ratio_len < 0.72:
+        return 0.0
+    sim = _difflib.SequenceMatcher(None, a, b).ratio()
+    shorter, longer = (a, b) if la <= lb else (b, a)
+    if len(shorter) >= 10 and shorter in longer and ratio_len >= 0.78:
+        sim = max(sim, 0.90)
+    return sim
+
+
+@router.post("/meetings/{meeting_id}/check-duplicate-tasks")
+def check_duplicate_tasks(
+    meeting_id: str,
+    body: _DuplicateCheckRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    meeting = db.get(Meeting, meeting_id)
+    if not meeting:
+        raise HTTPException(404, "会议不存在")
+    meeting_access(db, user, meeting)
+
+    threshold = body.threshold or 0.90
+    targets = []
+    for item in body.items:
+        norm = _normalize_dup_text(item.content)
+        if len(norm) >= 4:
+            targets.append((item, norm))
+    if not targets:
+        return {"duplicates": []}
+
+    def _same_meeting_series(a: Meeting, b: Meeting) -> bool:
+        if a.id == b.id:
+            return True
+        if a.series_id and b.series_id and a.series_id == b.series_id:
+            return True
+        if not a.series_id and not b.series_id and a.title and b.title and a.title.strip() == b.title.strip():
+            return True
+        return False
+
+    # 1. All non-withdrawn Tasks from other meetings
+    other_rows = db.execute(
+        select(Task, Meeting)
+        .join(Meeting, Meeting.id == Task.source_meeting_id)
+        .where(
+            Task.source_meeting_id.is_not(None),
+            Task.source_meeting_id != meeting.id,
+            Task.withdrawn_at.is_(None),
+        )
+    ).all()
+
+    candidates = []
+    for task, src_meeting in other_rows:
+        if _same_meeting_series(meeting, src_meeting):
+            continue
+        norm = _normalize_dup_text(task.content)
+        full_norm = _normalize_dup_text(f"{task.content or ''} {task.requirements or ''}")
+        if len(norm) >= 4:
+            candidates.append((norm, full_norm, task, src_meeting))
+
+    # 2. Published unlinked/historical items in other meetings' latest published snapshots
+    snap_rows = db.execute(
+        select(MeetingVersion, Meeting)
+        .join(
+            Meeting,
+            (MeetingVersion.meeting_id == Meeting.id)
+            & (MeetingVersion.number == Meeting.published_version),
+        )
+        .where(Meeting.id != meeting.id)
+        .order_by(Meeting.meeting_date.desc())
+    ).all()
+    hist_candidates = []
+    seen_hist_series: set[tuple[str, str]] = set()
+    for mv, om in snap_rows:
+        if _same_meeting_series(meeting, om):
+            continue
+        for it in (mv.snapshot or {}).get("items", []):
+            if it.get("task_id"):
+                continue
+            hnorm = _normalize_dup_text(it.get("content") or "")
+            if len(hnorm) < 4:
+                continue
+            series_key = (om.series_id or om.title or om.id, hnorm)
+            if series_key in seen_hist_series:
+                continue
+            seen_hist_series.add(series_key)
+            hist_candidates.append((hnorm, it, om))
+
+    # 3. Unpublished drafts of other meetings
+    draft_meetings = list(
+        db.scalars(
+            select(Meeting).where(
+                Meeting.id != meeting.id,
+                Meeting.draft.is_not(None),
+            )
+        )
+    )
+    draft_candidates = []
+    for dm in draft_meetings:
+        if _same_meeting_series(meeting, dm):
+            continue
+        for di in (dm.draft or {}).get("items", []):
+            if di.get("section") != "new" or di.get("task_id"):
+                continue
+            dnorm = _normalize_dup_text(di.get("content") or "")
+            if len(dnorm) >= 4:
+                draft_candidates.append((dnorm, di, dm))
+
+    owner_cache: dict[str, list[str]] = {}
+    user_name_cache: dict[str, str] = {}
+
+    def _uname(uid_val: str) -> str:
+        if uid_val not in user_name_cache:
+            u = db.get(User, uid_val)
+            user_name_cache[uid_val] = u.name if u else ""
+        return user_name_cache[uid_val]
+
+    def _task_owners(tid: str) -> list[str]:
+        if tid not in owner_cache:
+            oids = list(db.scalars(select(TaskOwner.user_id).where(TaskOwner.task_id == tid)))
+            owner_cache[tid] = [n for n in (_uname(oid) for oid in oids) if n]
+        return owner_cache[tid]
+
+    duplicates = []
+    for item, norm in targets:
+        matches = []
+        seen_keys = set()
+        for cnorm, full_norm, task, src_meeting in candidates:
+            if item.task_id and task.id == item.task_id:
+                continue
+            sim = max(_dup_similarity(norm, cnorm), _dup_similarity(norm, full_norm))
+            if sim >= threshold:
+                key = ("task", task.id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                matches.append(
+                    {
+                        "task_id": task.id,
+                        "task_code": task.code,
+                        "content": task.content,
+                        "similarity": round(sim * 100),
+                        "meeting_id": src_meeting.id,
+                        "meeting_title": src_meeting.title,
+                        "meeting_date": src_meeting.meeting_date.isoformat() if src_meeting.meeting_date else "",
+                        "owner_names": _task_owners(task.id),
+                        "due_date": task.due_date.isoformat() if task.due_date else "",
+                        "status": task.status,
+                        "is_draft": False,
+                    }
+                )
+        for hnorm, it, om in hist_candidates:
+            sim = _dup_similarity(norm, hnorm)
+            if sim >= threshold:
+                key = ("hist", om.series_id or om.id, hnorm)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                onames = it.get("owner_names") or [n for n in (_uname(oid) for oid in (it.get("owner_ids") or [])) if n]
+                matches.append(
+                    {
+                        "task_id": None,
+                        "task_code": "会议任务",
+                        "content": it.get("content") or "",
+                        "similarity": round(sim * 100),
+                        "meeting_id": om.id,
+                        "meeting_title": om.title,
+                        "meeting_date": om.meeting_date.isoformat() if om.meeting_date else "",
+                        "owner_names": onames,
+                        "due_date": it.get("postponed_due_date") or it.get("due_date") or "",
+                        "status": it.get("status") or "进行中",
+                        "is_draft": False,
+                    }
+                )
+        for dnorm, di, dm in draft_candidates:
+            sim = _dup_similarity(norm, dnorm)
+            if sim >= threshold:
+                key = ("draft", dm.id, di.get("id") or dnorm)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                matches.append(
+                    {
+                        "task_id": None,
+                        "task_code": "草稿未发布",
+                        "content": di.get("content") or "",
+                        "similarity": round(sim * 100),
+                        "meeting_id": dm.id,
+                        "meeting_title": dm.title,
+                        "meeting_date": dm.meeting_date.isoformat() if dm.meeting_date else "",
+                        "owner_names": [n for n in (_uname(oid) for oid in (di.get("owner_ids") or [])) if n],
+                        "due_date": di.get("due_date") or "",
+                        "status": "草稿",
+                        "is_draft": True,
+                    }
+                )
+        if matches:
+            matches.sort(key=lambda m: (-m["similarity"], m["meeting_date"] or ""), reverse=False)
+            duplicates.append(
+                {
+                    "item_id": item.id,
+                    "content": item.content,
+                    "matches": matches[:5],
+                }
+            )
+
+    return {"duplicates": duplicates}
+
+
+@router.get("/meetings/{meeting_id}/direct-tasks/candidates")
+def meeting_direct_task_candidates(
+    meeting_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    meeting = db.get(Meeting, meeting_id)
+    if not meeting:
+        raise HTTPException(404, "会议不存在")
+    meeting_access(db, user, meeting)
+    from app.services.meeting_direct_tasks import candidate_direct_tasks_for_meeting
+
+    meeting_access(db,user,meeting,edit=True)
+    rows = candidate_direct_tasks_for_meeting(db,meeting,user)
+    return {'tasks':rows,'items':rows}

@@ -18,8 +18,9 @@ const props = withDefaults(
     filename: string;
     allowCopy?: boolean;
     allowDownload?: boolean;
+    continuous?: boolean;
   }>(),
-  { allowCopy: true, allowDownload: true },
+  { allowCopy: true, allowDownload: true, continuous: false },
 );
 const container = ref<HTMLElement>();
 const loading = ref(false),
@@ -30,6 +31,21 @@ const imageFilename = computed(
   () => props.filename.replace(/\.pdf$/i, "") + ".png",
 );
 const pages = ref<{ number: number; width: number; height: number }[]>([]);
+const sheets = computed(() =>
+  pages.value.flatMap((page) => {
+    // Tile a long page so text stays sharp without allocating one huge canvas.
+    const height = props.continuous ? page.width * 2 : page.height;
+    return Array.from(
+      { length: Math.ceil(page.height / height) },
+      (_, index) => ({
+        number: page.number,
+        width: page.width,
+        height: Math.min(height, page.height - index * height),
+        offset: index * height,
+      }),
+    );
+  }),
+);
 let generation = 0;
 let task: PDFDocumentLoadingTask | undefined;
 let document: PDFDocumentProxy | undefined;
@@ -211,19 +227,21 @@ async function renderSheet(sheet: HTMLElement, current: number) {
     const viewport = page.getViewport({
       scale: width / page.getViewport({ scale: 1 }).width,
     });
+    const height = Number(sheet.dataset.height) * viewport.scale;
+    const offset = Number(sheet.dataset.offset) * viewport.scale;
     const density = Math.min(
       window.devicePixelRatio || 1,
       2,
-      Math.sqrt(3_000_000 / (viewport.width * viewport.height)),
+      Math.sqrt(3_000_000 / (viewport.width * height)),
     );
     const canvas = window.document.createElement("canvas");
     canvas.width = Math.ceil(viewport.width * density);
-    canvas.height = Math.ceil(viewport.height * density);
+    canvas.height = Math.ceil(height * density);
     canvas.setAttribute("aria-hidden", "true");
     const render = page.render({
       canvas,
       viewport,
-      transform: density === 1 ? undefined : [density, 0, 0, density, 0, 0],
+      transform: [density, 0, 0, density, 0, -offset * density],
     });
     rendering.set(sheet, render);
     await render.promise;
@@ -313,12 +331,14 @@ onBeforeUnmount(clear);
   <section
     ref="container"
     class="pdf-preview"
-    aria-label="发布前 PDF 纪要预览"
+    :class="{ 'pdf-preview-continuous': continuous }"
+    aria-label="发布前纪要预览"
     :aria-busy="loading"
   >
     <div class="pdf-preview-toolbar">
       <span
-        >PDF 预览<span v-if="pages.length">
+        >{{ continuous ? "连续长图预览" : "PDF 预览"
+        }}<span v-if="pages.length && !continuous">
           · 共 {{ pages.length }} 页</span
         ></span
       >
@@ -355,18 +375,30 @@ onBeforeUnmount(clear);
         alt="完整会议纪要，可右键或长按复制"
       />
     </figure>
-    <template v-else>
-      <figure v-for="page in pages" :key="page.number" class="pdf-preview-page">
+    <div v-else class="pdf-preview-document">
+      <figure
+        v-for="(page, index) in sheets"
+        :key="`${page.number}:${page.offset}`"
+        class="pdf-preview-page"
+      >
         <div
           class="pdf-preview-sheet"
           :data-page="page.number"
+          :data-height="page.height"
+          :data-offset="page.offset"
           :style="{ aspectRatio: `${page.width} / ${page.height}` }"
           role="img"
-          :aria-label="`纪要第 ${page.number} 页`"
+          :aria-label="
+            continuous
+              ? `纪要连续预览第 ${index + 1} 段`
+              : `纪要第 ${page.number} 页`
+          "
         />
-        <figcaption>第 {{ page.number }} / {{ pages.length }} 页</figcaption>
+        <figcaption v-if="!continuous">
+          第 {{ page.number }} / {{ pages.length }} 页
+        </figcaption>
       </figure>
-    </template>
+    </div>
   </section>
 </template>
 
@@ -400,6 +432,13 @@ onBeforeUnmount(clear);
 }
 .pdf-preview-page {
   margin: 12px;
+}
+.pdf-preview-continuous .pdf-preview-document {
+  margin: 12px;
+  background: white;
+}
+.pdf-preview-continuous .pdf-preview-document .pdf-preview-page {
+  margin: 0;
 }
 .pdf-preview-sheet {
   width: 100%;

@@ -194,6 +194,8 @@ const backLocation = computed(() => {
         history: false,
       };
   }
+  if (route.path.startsWith("/my-task-reports/"))
+    return { path: "/tasks", history: false };
   if (route.path.startsWith("/settings/"))
     return { path: "/settings", history: false };
   return current === "/meetings" ? null : { path: "/meetings", history: false };

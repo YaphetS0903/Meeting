@@ -11,7 +11,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
-    Integer,
+    Float, Integer,
     String,
     Text,
     UniqueConstraint,
@@ -428,3 +428,55 @@ class SystemSetting(Base):
 
 
 Index("ix_assessment_current", Assessment.meeting_id, Assessment.meeting_version)
+
+
+class PeriodicTaskReportBatch(Identity, Base):
+    __tablename__ = "periodic_task_report_batches"
+    push_date: Mapped[date] = mapped_column(Date)
+    batch_kind: Mapped[str] = mapped_column(String(24))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cutoff_is_actual: Mapped[bool] = mapped_column(Boolean, default=False)
+    generation_state: Mapped[str] = mapped_column(String(24), default="ready")
+    generation_error: Mapped[str | None] = mapped_column(Text)
+    notification_state: Mapped[str] = mapped_column(String(24), default="pending")
+    notification_error: Mapped[str | None] = mapped_column(Text)
+    outbox_event_id: Mapped[str | None] = mapped_column(String(36))
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    message_title: Mapped[str] = mapped_column(String(120), default="")
+    message_content: Mapped[str] = mapped_column(Text, default="")
+    __table_args__ = (
+        UniqueConstraint("push_date", "user_id", name="uq_periodic_report_batch_date_user"),
+        Index("ix_periodic_report_batch_user", "user_id", "push_date"),
+        Index("ix_periodic_report_batch_state", "push_date", "notification_state"),
+    )
+
+
+class PeriodicTaskReport(Identity, Base):
+    __tablename__ = "periodic_task_reports"
+    batch_id: Mapped[str] = mapped_column(ForeignKey("periodic_task_report_batches.id", ondelete="CASCADE"))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    user_name: Mapped[str] = mapped_column(String(120))
+    push_date: Mapped[date] = mapped_column(Date)
+    report_kind: Mapped[str] = mapped_column(String(24))
+    period_start: Mapped[date] = mapped_column(Date)
+    period_end: Mapped[date] = mapped_column(Date)
+    period_start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    period_end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cutoff_is_actual: Mapped[bool] = mapped_column(Boolean, default=False)
+    total_count: Mapped[int] = mapped_column(Integer, default=0)
+    completed_count: Mapped[int] = mapped_column(Integer, default=0)
+    incomplete_count: Mapped[int] = mapped_column(Integer, default=0)
+    not_due_count: Mapped[int] = mapped_column(Integer, default=0)
+    excluded_count: Mapped[int] = mapped_column(Integer, default=0)
+    closed_count: Mapped[int] = mapped_column(Integer, default=0)
+    assessed_count: Mapped[int] = mapped_column(Integer, default=0)
+    completion_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    __table_args__ = (
+        UniqueConstraint("batch_id", "report_kind", name="uq_periodic_report_batch_kind"),
+        Index("ix_periodic_report_user_date", "user_id", "push_date"),
+    )

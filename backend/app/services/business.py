@@ -92,6 +92,9 @@ def task_wecom_enabled(db: Session, task: Task) -> bool:
 
 
 def notification_enabled(db: Session, channel: str, payload: dict) -> bool:
+    if payload.get("periodic_task_report"):
+        from app.services.periodic_task_reports import periodic_reports_enabled
+        return periodic_reports_enabled(db)
     if payload.get("deadline_reminder"):
         from app.services.deadline_reminders import enabled
 
@@ -188,8 +191,40 @@ def active_user(db: Session, user_id: str):
     return user
 
 
+def _ordered_owners(live_owners, preferred_order):
+    if not preferred_order:
+        return list(live_owners)
+    live_set = set(live_owners)
+    ordered = [oid for oid in preferred_order if oid in live_set]
+    seen = set(ordered)
+    for oid in live_owners:
+        if oid not in seen:
+            ordered.append(oid)
+            seen.add(oid)
+    return ordered
+
+
 def owner_ids(db, task):
-    return list(db.scalars(select(TaskOwner.user_id).where(TaskOwner.task_id == task.id)))
+    live = list(db.scalars(select(TaskOwner.user_id).where(TaskOwner.task_id == task.id)))
+    if len(live) <= 1 or not task.source_meeting_id:
+        return live
+    src_meeting = db.get(Meeting, task.source_meeting_id)
+    if not src_meeting or not src_meeting.published_version:
+        return live
+    mv = db.scalar(
+        select(MeetingVersion).where(
+            MeetingVersion.meeting_id == src_meeting.id,
+            MeetingVersion.number == src_meeting.published_version,
+        )
+    )
+    if not mv or not mv.snapshot:
+        return live
+    for row in mv.snapshot.get("items", []):
+        if row.get("section") == "new" and (
+            row.get("task_id") == task.id or row.get("id") == task.source_item_id
+        ):
+            return _ordered_owners(live, row.get("owner_ids"))
+    return live
 
 
 def task_snapshot(db, task, *, owners=None):
@@ -358,20 +393,25 @@ def validate_draft(
     previous = previous or {}
     previous_items = {item["id"]: item for item in previous.get("items", [])}
 
-    def check_person(identifier, preserved=False):
+    def check_person(identifier, preserved=False, label=""):
         person = db.get(User, identifier)
         if not person or (not person.active and not preserved):
-            raise HTTPException(422, "人员不存在或已停用，请重新选择；历史记录可保留原人员")
+            who = f"「{person.name}」" if person else ""
+            prefix = f"{label}" if label else "人员"
+            raise HTTPException(
+                422,
+                f"{prefix}{who}不存在或已离职/停用，请重新选择或更换交接人；历史记录可保留原人员",
+            )
 
-    for role in ("host_id", "recorder_id", "reviewer_id"):
+    for role, rlabel in (("host_id", "主持人"), ("recorder_id", "编制人"), ("reviewer_id", "审核人")):
         identifier = getattr(draft, role)
         if identifier:
-            check_person(identifier, previous.get(role) == identifier)
+            check_person(identifier, previous.get(role) == identifier, rlabel)
     for identifier in draft.attendee_ids:
-        check_person(identifier, identifier in previous.get("attendee_ids", []))
-    for role in ("recipient_ids", "cc_ids"):
+        check_person(identifier, identifier in previous.get("attendee_ids", []), "参会人员")
+    for role, rlabel in (("recipient_ids", "通知收件人"), ("cc_ids", "抄送人")):
         for identifier in getattr(draft, role):
-            check_person(identifier, (historical or not notify) and identifier in previous.get(role, []))
+            check_person(identifier, (historical or not notify) and identifier in previous.get(role, []), rlabel)
     for item in draft.items:
         if not item.content.strip() or not item.owner_ids:
             raise HTTPException(422, "请补全每条任务的内容和责任人")
@@ -386,11 +426,18 @@ def validate_draft(
             raise HTTPException(422, "已发布的延期记录不能清除")
         if item.postponed_due_date:
             if item.section != "review" or (item.status != "未到期" and not same_postponement):
-                raise HTTPException(422, "只有上期未到期任务可以延期")
-            if not item.due_date or item.postponed_due_date <= item.due_date:
-                raise HTTPException(422, "延期日期必须晚于原计划完成日期")
+                raise HTTPException(422, "只有上期未到期任务可以更改日期")
+            if not item.due_date or item.postponed_due_date == item.due_date:
+                raise HTTPException(422, "新的计划完成日期不能与原计划完成日期相同")
+            if not same_postponement and (
+                item.postponed_due_date.year, item.postponed_due_date.month
+            ) < (item.due_date.year, item.due_date.month):
+                raise HTTPException(
+                    422,
+                    "不能往前跨月修改日期：绩效统计按月度核算，若往前跨月修改，修改后的任务将不会计入绩效统计，请选择原月份及之后的日期",
+                )
             if not same_postponement and item.postponed_due_date < draft.meeting_date:
-                raise HTTPException(422, "延期日期不能早于会议日期")
+                raise HTTPException(422, "新的计划完成日期不能早于会议日期")
         preserved_assignment = bool(
             prior
             and prior["section"] == item.section
@@ -603,6 +650,8 @@ def create_meeting(
     )
     db.add(meeting)
     db.flush()
+    from app.services.meeting_direct_tasks import validate_direct_changes
+    validate_direct_changes(db,actor,meeting,meeting.draft,{})
     audit(db, actor, "meeting.create", meeting, after=meeting.draft)
     return meeting
 
@@ -672,6 +721,8 @@ def save_meeting(db: Session, actor: User, meeting_id: str, draft: MeetingDraft,
     if next_files - prior_files and not file_allowed(db, actor, meeting, "upload"):
         raise HTTPException(403, "没有添加会议附件的权限")
     before = meeting.draft
+    from app.services.meeting_direct_tasks import validate_direct_changes
+    validate_direct_changes(db,actor,meeting,draft.model_dump(mode="json"),meeting.draft)
     meeting.draft = draft.model_dump(mode="json")
     meeting.draft_version += 1
     if meeting.published_version == 0:
@@ -1000,6 +1051,8 @@ def publish(db: Session, actor: User, meeting_id: str, command: PublishRequest):
     if len(new_links) != len(set(new_links)):
         raise HTTPException(422, "同一任务在本次安排中只能更新一次")
     locked_tasks = {identifier: locked_get(db, Task, identifier) for identifier in linked_ids}
+    if any(t is not None and t.source_meeting_id is None for t in locked_tasks.values()):
+        raise HTTPException(422,'请通过关联直派任务跟进，不能将直派任务转成普通会议任务')
     frozen_assignments = set()
     frozen_postponements = set()
 
@@ -1014,6 +1067,22 @@ def publish(db: Session, actor: User, meeting_id: str, command: PublishRequest):
             == (item.postponed_due_date.isoformat() if item.postponed_due_date else None)
         )
 
+    def historical_postponement_covered(item):
+        prior = previous_items.get(item.id)
+        if not (
+            prior
+            and prior["section"] == "review"
+            and prior.get("task_id") == item.task_id
+            and prior.get("task_version") == item.task_version
+            and prior.get("postponed_due_date")
+            and item.postponed_due_date
+            and item.task_id
+            and item.task_id in locked_tasks
+        ):
+            return False
+        task = locked_tasks[item.task_id]
+        return bool(task.due_date and item.postponed_due_date <= task.due_date)
+
     postponement_links = [
         item.task_id
         for item in draft.items
@@ -1021,6 +1090,7 @@ def publish(db: Session, actor: User, meeting_id: str, command: PublishRequest):
         and item.postponed_due_date
         and item.task_id
         and not preserved_postponement(item)
+        and not historical_postponement_covered(item)
     ]
     review_links = [item.task_id for item in draft.items if item.section == "review" and item.task_id]
     if any(review_links.count(identifier) > 1 for identifier in postponement_links) or set(
@@ -1042,16 +1112,26 @@ def publish(db: Session, actor: User, meeting_id: str, command: PublishRequest):
             and previous.get("task_id") == item.task_id
             and previous.get("task_version") == item.task_version
         )
-        if preserved_postponement(item):
+        if preserved_postponement(item) or historical_postponement_covered(item):
             frozen_postponements.add(item.id)
         if item.postponed_due_date and item.id not in frozen_postponements and item.task_id:
             task = locked_tasks[item.task_id]
             if item.task_version != task.version:
                 raise HTTPException(409, "关联任务发生变化，请重新带入并核对延期日期")
             if task.closed_at or task.status in {"已完成", "关闭", "不统计"}:
-                raise HTTPException(409, "任务已结束，不能延期")
-            if task.due_date and item.postponed_due_date <= task.due_date:
-                raise HTTPException(422, "延期日期必须晚于任务的最新计划完成日期")
+                raise HTTPException(
+                    409,
+                    f"任务「{task.content[:24]}」已验证关闭或结束，不能延期；请取消该条延期并将完成结果设为「已完成」",
+                )
+            if task.due_date and item.postponed_due_date == task.due_date:
+                raise HTTPException(422, "新的计划完成日期不能与任务的最新计划完成日期相同")
+            if task.due_date and (
+                item.postponed_due_date.year, item.postponed_due_date.month
+            ) < (task.due_date.year, task.due_date.month):
+                raise HTTPException(
+                    422,
+                    "不能往前跨月修改日期：绩效统计按月度核算，若往前跨月修改，修改后的任务将不会计入绩效统计，请选择原月份及之后的日期",
+                )
         if (
             item.task_id
             and not frozen_review
@@ -1110,6 +1190,9 @@ def publish(db: Session, actor: User, meeting_id: str, command: PublishRequest):
     snapshot["reviewer_name"] = db.get(User, draft.reviewer_id).name if draft.reviewer_id else ""
     snapshot["attendee_names"] = [db.get(User, x).name for x in draft.attendee_ids]
     snapshot["online_attendee_names"] = [db.get(User, x).name for x in draft.online_attendee_ids]
+    from app.services.meeting_direct_tasks import review_snapshot
+
+    snapshot["direct_tasks"] = review_snapshot(db,actor,meeting,snapshot, publish_number=number)
     for i, item in enumerate(draft.items):
         target = snapshot["items"][i]
         target["owner_names"] = [db.get(User, x).name for x in item.owner_ids]
@@ -1460,12 +1543,28 @@ def apply_completion(db: Session, actor: User, task_id: str, command: ApplyCompl
         raise HTTPException(409, "任务已关闭")
     if task.version != command.expected_version:
         raise HTTPException(409, "任务版本已变化")
-    if db.scalar(
-        select(CompletionRequest.id).where(
-            CompletionRequest.task_id == task.id, CompletionRequest.state == "pending"
+    max_attempts = 3
+    my_attempts = db.scalar(
+        select(func.count(CompletionRequest.id)).where(
+            CompletionRequest.task_id == task.id,
+            CompletionRequest.applicant_id == actor.id,
         )
-    ):
-        raise HTTPException(409, "共同责任人已提交申请，请等待验证")
+    ) or 0
+    if my_attempts >= max_attempts:
+        raise HTTPException(422, f"每个任务每人最多可提交 {max_attempts} 次完成凭证，您的次数已用完")
+    pending_requests = list(
+        db.scalars(
+            select(CompletionRequest).where(
+                CompletionRequest.task_id == task.id,
+                CompletionRequest.state == "pending",
+            )
+        )
+    )
+    for pending_req in pending_requests:
+        if pending_req.applicant_id != actor.id:
+            raise HTTPException(409, "共同责任人已提交申请，请等待验证")
+    for pending_req in pending_requests:
+        pending_req.state = "superseded"
     for identifier in command.evidence_ids:
         evidence = db.get(Attachment, identifier)
         if (
@@ -1676,8 +1775,10 @@ def noncarried_historical_work_ids(db, series_id):
 
 
 def continuation_result(row, due_date, meeting_date, *, closed=False):
-    """Only a still-valid not-due result can be reused in the next review."""
-    return "未到期" if row.get("status") == "未到期" and due_date and due_date >= meeting_date and not closed else ""
+    """Closed tasks carry forward as completed; otherwise keep still-valid not-due status."""
+    if closed:
+        return "已完成"
+    return "未到期" if row.get("status") == "未到期" and due_date and due_date >= meeting_date else ""
 
 
 def continuation_items(db, actor, source, version, host_id, *, include_terminal=False, meeting_date=None):
@@ -1723,7 +1824,7 @@ def continuation_items(db, actor, source, version, host_id, *, include_terminal=
                 task_access(db, actor, task)
             if task.id in failed_reviews or task.id in terminal_reviews or not owner_ids(db, task):
                 continue
-            owners = owner_ids(db, task)
+            owners = _ordered_owners(owner_ids(db, task), row.get("owner_ids"))
             fields = {
                 "content": task.content,
                 "category": task.category,
@@ -2030,7 +2131,7 @@ def carry_forward(db: Session, actor: User, series_id: str, *, meeting_date=None
 
     if not db.get(MeetingSeries, series_id):
         raise HTTPException(404, "会议系列不存在")
-    query = visible_tasks(db, actor).where(Task.series_id == series_id, Task.withdrawn_at.is_(None))
+    query = visible_tasks(db, actor).where(Task.series_id == series_id, Task.source_meeting_id.is_not(None), Task.withdrawn_at.is_(None))
     if meeting_date:
         query = query.where(
             Task.source_meeting_id.in_(select(Meeting.id).where(Meeting.meeting_date <= meeting_date))

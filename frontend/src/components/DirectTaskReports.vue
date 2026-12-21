@@ -24,6 +24,7 @@ import StatusTag from "./StatusTag.vue";
 const statuses = ["已完成", "待验证", "未完成", "未到期"];
 const access = ref<any>(null),
   data = ref<any>(null);
+const issuerScope = ref<"senior" | "department">("senior");
 const range = ref<Record<string, string>>({}),
   department = ref(""),
   person = ref<string | null>(null);
@@ -84,6 +85,7 @@ async function load() {
       person.value = null;
     const requested = {
       ...range.value,
+      issuer_scope: issuerScope.value,
       department_id: canViewOthers.value ? department.value : undefined,
       person_id: canViewOthers.value ? person.value : state.me?.id,
     };
@@ -99,6 +101,11 @@ async function load() {
 }
 function changed(value: Record<string, string>) {
   range.value = value;
+  load();
+}
+function scopeChanged() {
+  department.value = "";
+  person.value = null;
   load();
 }
 function departmentChanged() {
@@ -156,6 +163,15 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="panel filters direct-filters">
+    <el-radio-group
+      v-model="issuerScope"
+      class="direct-issuer-scope"
+      aria-label="直接派发统计范围"
+      @change="scopeChanged"
+    >
+      <el-radio-button value="senior">总经理、执行总经理直接派发统计（参与绩效统计）</el-radio-button>
+      <el-radio-button value="department">部门领导直接派发统计（不参与绩效统计）</el-radio-button>
+    </el-radio-group>
     <div class="direct-period">
       <div>
         <span class="date-label">计划完成日期</span
@@ -167,7 +183,7 @@ onBeforeUnmount(() => {
           run(() =>
             download(
               '/reports/direct/export?' + query(loaded || {}),
-              '直接派发任务统计.xlsx',
+              issuerScope === 'department' ? '部门领导直接派发任务统计.xlsx' : '总经理执行总经理直接派发任务统计.xlsx',
             ),
           )
         "
@@ -273,7 +289,7 @@ onBeforeUnmount(() => {
         ></el-table-column>
       </el-table>
       <p class="direct-rule">
-        到期完成率 = 已到期且验证通过 ÷ 已到期有效任务；撤回任务不计入。
+        {{ issuerScope === "department" ? "本模块统计部门领导直接派发的任务（不参与绩效统计）。" : "本模块统计总经理、执行总经理直接派发的任务（参与绩效统计）。" }}到期完成率 = 已到期且验证通过 ÷ 已到期有效任务；撤回任务不计入。
       </p>
     </section>
   </template>
@@ -347,6 +363,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.direct-issuer-scope {
+  width: 100%;
+  margin-bottom: 16px;
+}
 .direct-period {
   display: flex;
   align-items: flex-end;

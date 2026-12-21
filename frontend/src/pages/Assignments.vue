@@ -34,6 +34,9 @@ const options = ref<{
   native_todo_auto_confirm: boolean;
   wecom_bound: boolean;
   wecom_notifications_enabled: boolean;
+  issuers?: any[];
+  senior_issuer_ids?: string[];
+  series?: { id: string; name: string; department_id: string | null }[];
   users: Person[];
 } | null>(null);
 const rows = ref<any[]>([]);
@@ -45,8 +48,10 @@ const form = ref({
   requirements: "",
   deliverable: "",
   due_date: null as string | null,
+  issuer_id: state.me?.id || "",
   owner_ids: [] as string[],
   verifier_id: state.me?.id || "",
+  series_id: "" as string | null,
 });
 const draftStorageKey = `direct-assignment-attempt:${state.me?.id}`;
 let attemptKey = clientId();
@@ -90,6 +95,7 @@ const openCount = computed(
 );
 const fieldErrors = ref({
   content: "",
+  issuer_id: "",
   owner_ids: "",
   verifier_id: "",
   due_date: "",
@@ -124,11 +130,45 @@ const allowed = computed(() => {
     }))
     .filter((person) => person.active && isEmployeeAccount(person));
 });
+const issuers = computed(() => {
+  const directory = new Map<string, any>(
+    state.directory.users.map((person: any) => [person.id, person]),
+  );
+  const raw = options.value?.issuers || [];
+  if (!raw.length && state.me) return [{ ...state.me, active: true }];
+  return raw
+    .map((person: any) => ({
+      ...directory.get(person.id),
+      ...person,
+      active: person.active !== false,
+    }))
+    .filter((person: any) => person.active && isEmployeeAccount(person));
+});
+const issuerName = computed(() => {
+  const found = issuers.value.find((p: any) => p.id === form.value.issuer_id);
+  if (found) return found.name;
+  return form.value.issuer_id === state.me?.id ? state.me.name : "待选择";
+});
+const selectedIssuerIsSenior = computed(() =>
+  (options.value?.senior_issuer_ids || []).includes(form.value.issuer_id),
+);
+const seriesOptions = computed(() => options.value?.series || []);
+const selectedSeriesName = computed(
+  () =>
+    seriesOptions.value.find((s) => s.id === form.value.series_id)?.name || "",
+);
 const verifiers = computed(() => {
-  if (!state.me || allowed.value.some((person) => person.id === state.me.id))
-    return allowed.value;
-  // The dispatcher may verify personally, as on the previous form.
-  return [...allowed.value, { ...state.me, active: true }];
+  const list = [...allowed.value];
+  const ids = new Set(list.map((p) => p.id));
+  if (state.me && !ids.has(state.me.id)) {
+    list.push({ ...state.me, active: true });
+    ids.add(state.me.id);
+  }
+  const selectedIssuer = issuers.value.find((p: any) => p.id === form.value.issuer_id);
+  if (selectedIssuer && !ids.has(selectedIssuer.id)) {
+    list.push(selectedIssuer);
+  }
+  return list;
 });
 const verifierWarning = computed(() => {
   const selected = verifiers.value.find(
@@ -142,7 +182,7 @@ const verifierWarning = computed(() => {
     : "";
 });
 const people = computed(
-  () => new Map(allowed.value.map((person) => [person.id, person.name])),
+  () => new Map([...allowed.value, ...issuers.value].map((person: any) => [person.id, person.name])),
 );
 async function load(background = false) {
   loadError.value = "";
@@ -166,6 +206,7 @@ async function assign() {
   formError.value = "";
   fieldErrors.value = {
     content: form.value.content.trim() ? "" : "请填写任务内容",
+    issuer_id: !form.value.issuer_id ? "请选择派发人" : "",
     owner_ids: !form.value.owner_ids.length
       ? "请选择责任人"
       : form.value.owner_ids.some(
@@ -182,6 +223,7 @@ async function assign() {
   };
   if (
     !form.value.content.trim() ||
+    fieldErrors.value.issuer_id ||
     fieldErrors.value.owner_ids ||
     fieldErrors.value.verifier_id ||
     !form.value.due_date
@@ -202,10 +244,11 @@ async function assign() {
     deliverable: form.value.deliverable.trim(),
     owner_ids: [...form.value.owner_ids].sort(),
     due_date: form.value.due_date || null,
+    series_id: form.value.series_id || null,
   };
   try {
     await ElMessageBox.confirm(
-      `确定向 ${names} 派发任务吗？截止日期：${form.value.due_date}。${verifierWarning.value}`,
+      `确定以「${issuerName.value}」为派发人向 ${names} 派发任务吗？截止日期：${form.value.due_date}。${selectedIssuerIsSenior.value ? "（将计入绩效统计）" : ""}${selectedSeriesName.value ? ` 将同步至「${selectedSeriesName.value}」会议纪要。` : ""}${verifierWarning.value}`,
       "确认派发任务",
       {
         confirmButtonText: "确认派发",
@@ -239,8 +282,10 @@ async function assign() {
       requirements: "",
       deliverable: "",
       due_date: null,
+      issuer_id: state.me?.id || "",
       owner_ids: [],
       verifier_id: state.me?.id || "",
+      series_id: "",
     };
     if (options.value?.native_todo_auto_confirm) {
       phase.value = nativeReady.value ? "请在企微弹窗中确认" : "任务已派发";
@@ -366,6 +411,35 @@ onMounted(() => run(load));
             </el-form-item>
             <div class="dispatch-fields">
               <el-form-item
+                label="派发人"
+                required
+                :error="fieldErrors.issuer_id"
+              >
+                <PeopleSelect
+                  v-model="form.issuer_id"
+                  search-only
+                  copyable
+                  :users="issuers"
+                  placeholder="默认本人，可输入姓名选择派发人"
+                  aria-label="选择派发人"
+                />
+                <p
+                  v-if="selectedIssuerIsSenior"
+                  class="small"
+                  style="color: #059669; margin: 4px 0 0"
+                  role="status"
+                >
+                  已选择总经理/执行总经理作为派发人，该任务将自动纳入绩效统计。
+                </p>
+                <p
+                  v-else
+                  class="muted small"
+                  style="margin: 4px 0 0"
+                >
+                  默认本人；若为总经理/执行总经理派发的任务，请选择对应领导以便自动计入绩效统计。
+                </p>
+              </el-form-item>
+              <el-form-item
                 label="责任人"
                 required
                 :error="fieldErrors.owner_ids"
@@ -418,6 +492,26 @@ onMounted(() => run(load));
                   placeholder="选填，例如：方案、清单、报告"
                   aria-label="输出物"
                 />
+              </el-form-item>
+              <el-form-item label="同步到指定会议系列（可选）">
+                <el-select
+                  v-model="form.series_id"
+                  clearable
+                  filterable
+                  placeholder="不关联会议（可选）"
+                  style="width: 100%"
+                  aria-label="同步到指定会议系列"
+                >
+                  <el-option
+                    v-for="s in seriesOptions"
+                    :key="s.id"
+                    :label="s.name"
+                    :value="s.id"
+                  />
+                </el-select>
+                <p class="muted small" style="margin: 4px 0 0">
+                  选择后，任务将带入该系列下一场未发布会议的「上期会议任务跟踪情况」，按原直派口径统计，不重复考核。
+                </p>
               </el-form-item>
             </div>
             <el-form-item label="补充说明">
@@ -510,6 +604,13 @@ onMounted(() => run(load));
                 <div>
                   <span>输出物</span>
                   <p>{{ form.deliverable }}</p>
+                </div>
+              </div>
+              <div v-if="selectedSeriesName" class="dispatch-preview-item">
+                <el-icon><Document /></el-icon>
+                <div>
+                  <span>同步会议系列</span>
+                  <p>{{ selectedSeriesName }}</p>
                 </div>
               </div>
             </div>

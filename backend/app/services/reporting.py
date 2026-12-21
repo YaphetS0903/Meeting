@@ -1,6 +1,6 @@
 from datetime import date
 
-from sqlalchemy import case, func, literal, or_, select
+from sqlalchemy import case, func, literal, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -10,6 +10,7 @@ from app.models import (
     ImportCandidate,
     ImportSource,
     Meeting,
+    MeetingVersion,
     Task,
     User,
     ValidationIssue,
@@ -32,7 +33,7 @@ def report(
     status=None,
     series_key=None,
     senior_only=False,
-    *, include_details=True, details_only=False, offset=0, limit=20, leader_id=None,
+    *, include_details=True, details_only=False, offset=0, limit=20, leader_id=None, meeting_ids=None, by_due_date=False,
 ):
     # Report authorization applies before all filters, groupings and Excel exports.
     access, person_id = report_filters(db, user, department_id, person_id, senior_only=senior_only)
@@ -75,6 +76,8 @@ def report(
     if senior_only:
         from app.services.senior_meetings import senior_meeting_ids
         query = query.where(Meeting.id.in_(senior_meeting_ids(db, leader_id=leader_id)))
+    if meeting_ids is not None:
+        query = query.where(Meeting.id.in_(meeting_ids))
     query = apply_series_key(query, series_key)
     if person_id:
         query = query.where(Assessment.user_id == person_id)
@@ -96,13 +99,38 @@ def report(
         linked_history = linked_history.where(Assessment.user_id == person_id)
     ranked = linked_history.subquery()
     pending = Assessment.status == "未到期"
+    superseded_hist = {
+        (ref["meeting_id"], ref["item_id"])
+        for snapshot in db.scalars(
+            select(MeetingVersion.snapshot).join(
+                Meeting,
+                (MeetingVersion.meeting_id == Meeting.id)
+                & (MeetingVersion.number == Meeting.published_version),
+            )
+        )
+        for item in (snapshot or {}).get("items", [])
+        if item.get("section") == "review"
+        and isinstance(item.get("historical_reference"), dict)
+        and (ref := item["historical_reference"]).get("meeting_id")
+        and ref.get("item_id")
+    }
+    hist_unlinked_ok = (
+        Assessment.task_id.is_(None)
+        & ~tuple_(Assessment.meeting_id, Assessment.item_id).in_(superseded_hist)
+        if superseded_hist
+        else Assessment.task_id.is_(None)
+    )
     query = query.outerjoin(Task, Task.id == Assessment.task_id).where(or_(
         ~pending,
-        Assessment.task_id.is_(None),
+        hist_unlinked_ok,
         Assessment.id.in_(select(ranked.c.assessment_id).where(ranked.c.position == 1)),
     ))
     due_date = case((pending, func.coalesce(Task.due_date, Assessment.due_date)), else_=Assessment.due_date)
-    period_date = case((pending, func.coalesce(due_date, Meeting.meeting_date)), else_=Meeting.meeting_date)
+    period_date = (
+        func.coalesce(due_date, Meeting.meeting_date)
+        if by_due_date
+        else case((pending, func.coalesce(due_date, Meeting.meeting_date)), else_=Meeting.meeting_date)
+    )
     query = query.where(period_date.between(start, end))
     departments = department_paths(db.scalars(select(Department)))
     def summary_for(filtered, *, per_person=False):

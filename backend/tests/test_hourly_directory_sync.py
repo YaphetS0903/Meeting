@@ -106,7 +106,7 @@ def test_worker_executes_hourly_task_with_automatic_mode_and_active_admin(db, te
     execute.assert_called_once_with(db, team["host"], automatic=True)
     schedule = worker.celery.conf.beat_schedule["directory-sync"]
     assert schedule["task"] == worker.directory_sync.name
-    assert schedule["schedule"].minute == {0}
+    assert schedule["schedule"].minute == {40}
     assert schedule["schedule"].hour == set(range(24))
     assert schedule["options"]["expires"] < 3600
 

@@ -1,6 +1,6 @@
 """Transactional outbox with explicit ambiguous-delivery state (no blind resend)."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from celery import Celery
@@ -32,8 +32,10 @@ celery.conf.update(
         "reminders": {"task": "app.worker.reminders", "schedule": crontab(minute=0)},
         "deadline-reminders": {"task": "app.worker.deadline_reminders", "schedule": crontab(hour=9, minute=0),
                                "options": {"expires": 3300}},
-        "directory-sync": {"task": "app.worker.directory_sync", "schedule": crontab(minute=0),
-                           "options": {"expires": 3300}},
+        "periodic-task-reports": {"task": "app.worker.periodic_task_reports", "schedule": crontab(hour=9, minute=0),
+                                  "options": {"expires": 3300}},
+        "directory-sync": {"task": "app.worker.directory_sync", "schedule": crontab(minute=40),
+                           "options": {"expires": 480}},
     },
 )
 
@@ -246,3 +248,33 @@ def deadline_reminders():
 
     with SessionLocal.begin() as db:
         return enqueue_due_reminders(db, now())
+
+
+REPORT_RETRY_DELAYS = (30, 120, 300)
+
+
+@celery.task(name="app.worker.periodic_task_reports", bind=True, max_retries=len(REPORT_RETRY_DELAYS))
+def periodic_task_reports(self, started_at=None, user_ids=None):
+    from sqlalchemy.exc import OperationalError
+
+    from app.services.periodic_task_reports import CHINA, enqueue_periodic_task_reports
+
+    current = now()
+    started = datetime.fromisoformat(started_at) if started_at else current
+    if started.astimezone(CHINA).date() != current.astimezone(CHINA).date():
+        return {"state": "skipped", "reason": "已跨日，停止自动重试", "enqueued": 0}
+
+    attempt = self.request.retries
+    try:
+        result = enqueue_periodic_task_reports(SessionLocal, started, user_ids=user_ids)
+    except OperationalError as exc:
+        # A roster read failed before processing. Reuse the exact same scope and cutoff.
+        if attempt >= len(REPORT_RETRY_DELAYS):
+            raise
+        raise self.retry(exc=exc, args=(started.isoformat(), user_ids), kwargs={},
+                         countdown=REPORT_RETRY_DELAYS[attempt], expires=3300)
+    failed = result.pop("failed_user_ids", [])
+    if failed and attempt < len(REPORT_RETRY_DELAYS):
+        raise self.retry(args=(started.isoformat(), failed), kwargs={},
+                         countdown=REPORT_RETRY_DELAYS[attempt], expires=3300)
+    return result

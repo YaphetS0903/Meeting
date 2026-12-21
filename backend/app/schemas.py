@@ -75,7 +75,17 @@ class MeetingItem(BaseModel):
         return list(dict.fromkeys(values))
 
 
+class DirectTaskReview(BaseModel):
+    task_version: int = Field(ge=1)
+    original_status: Literal['已完成','未完成','未到期','待验证']
+    request_id: str | None = None
+    status: Literal['已完成','未完成','未到期'] | None = None
+    postponed_due_date: date | None = None
+    notes: str = Field(default='',max_length=2000)
+
+
 class MeetingDraft(BaseModel):
+    direct_task_reviews: dict[str, DirectTaskReview] = Field(default_factory=dict,max_length=500)
     title: str = Field(min_length=1, max_length=500)
     department_id: str | None = None
     series_id: str | None = None
@@ -99,6 +109,8 @@ class MeetingDraft(BaseModel):
     sheet_import_id: str | None = None
     import_confirmed_issues: list[str] = Field(default_factory=list, max_length=2000)
     history_backfill: bool = False
+    direct_task_ids: list[str] = Field(default_factory=list, max_length=200)
+    direct_task_excluded_ids: list[str] = Field(default_factory=list, max_length=200)
 
     @field_validator("cc_emails")
     @classmethod

@@ -40,9 +40,11 @@ class Settings(BaseSettings):
     native_todo_all_active_users: bool = False
     native_todo_app_enabled: bool = False
     wecom_direct_notifications_enabled: bool = False
+    periodic_task_reports_enabled: bool = False
+    periodic_task_reports_extra_monthly_dates: str = ""
     native_todo_cli_path: Path = Path("/usr/local/bin/wecom-cli")
     native_todo_allowed_wecom_ids: str = ""
-    max_upload_mb: int = 30
+    max_upload_mb: int = 100
     backup_dir: Path = Path(__file__).resolve().parents[3] / "backups"
     monitor_state_dir: Path = Path(__file__).resolve().parents[3] / "monitor-state"
     monitor_interval_seconds: int = Field(default=60, ge=15, le=3600)

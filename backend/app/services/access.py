@@ -160,7 +160,12 @@ def can_manage_direct_task(db, actor, task, action="edit"):
     if actor.is_admin:
         return True
     if task.issuer_id != actor.id:
-        return False
+        from app.models import DirectAssignmentRequest
+        is_creator = bool(db.scalar(select(DirectAssignmentRequest.id).where(
+            DirectAssignmentRequest.task_id == task.id, DirectAssignmentRequest.actor_id == actor.id
+        )))
+        if not is_creator:
+            return False
     scope = permission_scope(db, actor, "dispatch." + action)
     if scope.all or scope.self_only:
         return True

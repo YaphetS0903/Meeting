@@ -38,6 +38,7 @@ const router = createRouter({
     },
     { path: "/validation", redirect: "/meetings" },
     { path: "/reports", component: () => import("./pages/Reports.vue") },
+    { path: "/my-task-reports/:id", component: () => import("./pages/PersonalTaskReport.vue") },
     { path: "/settings", component: () => import("./pages/Settings.vue") },
     {
       path: "/operation-logs",

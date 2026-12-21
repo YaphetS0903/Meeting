@@ -13,11 +13,12 @@ from app.services.access import department_subtree_ids
 from app.services.business import today
 from app.services.exports import style_sheet, text_cell
 from app.services.report_access import report_filters
+from app.services.senior_meetings import SENIOR_PARTICIPANTS
 
 STATUSES = ("已完成", "待验证", "未完成", "未到期")
 
 
-def scoped_rows(db, actor, department_id=None, person_id=None):
+def scoped_rows(db, actor, department_id=None, person_id=None, *, issuer_scope="senior"):
     access, person_id = report_filters(db, actor, department_id, person_id)
     people = access.people().with_only_columns(User.id)
     if access.mode == "self":
@@ -32,6 +33,7 @@ def scoped_rows(db, actor, department_id=None, person_id=None):
         .correlate(Task)
     )
     status = case(
+        (Task.completion_reviewed.is_(True) & Task.closed_at.is_not(None), "已完成"),
         (current_request.where(CompletionRequest.state == "approved").exists(), "已完成"),
         (current_request.where(CompletionRequest.state == "pending", Task.closed_at.is_(None)).exists(), "待验证"),
         (Task.due_date <= today(), "未完成"),
@@ -46,7 +48,12 @@ def scoped_rows(db, actor, department_id=None, person_id=None):
         .join(TaskOwner, TaskOwner.task_id == Task.id)
         .join(User, User.id == TaskOwner.user_id)
         .where(
-            Task.source_meeting_id.is_(None), Task.issuer_id.is_not(None),
+            Task.source_meeting_id.is_(None),
+            (
+                (Task.issuer_id.is_not(None) & Task.issuer_id.not_in(tuple(SENIOR_PARTICIPANTS)))
+                if issuer_scope == "department"
+                else Task.issuer_id.in_(tuple(SENIOR_PARTICIPANTS))
+            ),
             Task.withdrawn_at.is_(None), User.id.in_(people),
         )
     )
@@ -75,15 +82,15 @@ def metrics(row):
 def direct_report(
     db, actor, start: date, end: date, department_id=None, person_id=None, status=None,
     *, include_details=False, details_only=False, offset=0, limit=20, all_details=False,
-    performance_details=False,
+    performance_details=False, issuer_scope="senior",
 ):
     if start > end:
         raise HTTPException(422, "开始日期不能晚于结束日期")
     if status and not performance_details and status not in STATUSES:
         raise HTTPException(422, "无效的直接派发任务统计状态")
-    scoped = scoped_rows(db, actor, department_id, person_id)
+    scoped = scoped_rows(db, actor, department_id, person_id, issuer_scope=issuer_scope)
     rows = scoped.where(Task.due_date.between(start, end)).subquery()
-    result = {"start": start.isoformat(), "end": end.isoformat(), "as_of": today().isoformat()}
+    result = {"start": start.isoformat(), "end": end.isoformat(), "as_of": today().isoformat(), "issuer_scope": issuer_scope}
     if not details_only:
         summary = db.execute(select(*aggregate_columns(rows, today()))).mappings().one()
         groups = db.execute(
@@ -150,7 +157,7 @@ def export_direct_report(data):
     summary = book.active
     summary.title = "派发任务汇总"
     rows = [
-        ["按最新计划完成日期", data["start"], data["end"], "统计截至", data["as_of"]],
+        ["按最新计划完成日期", data["start"], data["end"], "统计截至", data["as_of"], "统计范围", "部门领导直接派发统计（不参与绩效统计）" if data.get("issuer_scope") == "department" else "总经理、执行总经理直接派发统计（参与绩效统计）"],
         ["姓名", "任务总数", *STATUSES, "已到期任务", "到期已完成", "到期完成率"],
     ]
     for group in [{"label": "合计（任务去重）", **data["summary"]}, *data["groups"]]:

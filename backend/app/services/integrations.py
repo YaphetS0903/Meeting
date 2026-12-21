@@ -386,7 +386,7 @@ def oauth_destination(value, client="desktop"):
         or parsed.netloc
         or parsed.fragment
         or not re.fullmatch(
-            r"/(tasks|task-overview|assignments|my-assignments|verifications|history-meetings|meetings(?:/[A-Za-z0-9-]+(?:/native-todos)?)?|reports|validation|settings(?:/(?:employees|roles|notifications|monitoring|integrations|sync))?|operation-logs|me|change-password)",
+            r"/(tasks|task-overview|assignments|my-assignments|verifications|history-meetings|meetings(?:/[A-Za-z0-9-]+(?:/native-todos)?)?|reports|my-task-reports/[A-Za-z0-9-]+|validation|settings(?:/(?:employees|roles|notifications|monitoring|integrations|sync))?|operation-logs|me|change-password)",
             parsed.path,
         )
     ):
@@ -550,6 +550,9 @@ def send_wecom(db, event):
     if not notification_enabled(db, "wecom", event.payload):
         return {"skipped": "该来源的外部提醒已关闭，未发送且不会补发"}
     p = event.payload
+    if p.get("periodic_task_report"):
+        from app.services.periodic_task_reports import send_periodic_task_report
+        return send_periodic_task_report(db, event)
     if p.get("deadline_reminder"):
         from app.models import now
         from app.services.deadline_reminders import CHINA, digest_tasks

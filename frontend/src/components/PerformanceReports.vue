@@ -223,6 +223,7 @@ onBeforeUnmount(() => {
         <span v-if="data && canViewOthers" class="count">{{
           data.groups.length
         }}</span>
+        <span style="margin-left: 10px; padding: 3px 10px; border-radius: 6px; background: #f1f5f9; color: #475569; font-size: 13px; font-weight: 400;">统计口径：仅纳入中高层会议及总经理、执行总经理参与或直接派发的任务</span>
       </h2>
     </header>
     <div class="filters performance-filters">
@@ -337,6 +338,12 @@ onBeforeUnmount(() => {
           绩效达成率＝已完成
           ÷（已完成＋未完成）。共同负责的任务按每人的结果统计。统计截至
           {{ data.as_of }}。
+        </p>
+        <p>
+          <strong>计算示例</strong>　某员工当月有 15 条任务，其中已完成 8
+          条、未完成 2 条、未到期 3 条、不统计 1 条、已关闭 1 条。
+          只有已完成和未完成的 10 条参与计算，绩效达成率为
+          <strong class="rate-example">8 ÷（8＋2）× 100%＝80%</strong>。
         </p>
         <p v-if="data.undated_count">
           另有 {{ data.undated_count }} 项派发任务未设计划完成日期，未计入本期。
@@ -469,6 +476,9 @@ onBeforeUnmount(() => {
 }
 .performance-rules p {
   margin: 4px 0;
+}
+.rate-example {
+  white-space: nowrap;
 }
 .performance-details {
   display: grid;

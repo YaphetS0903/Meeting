@@ -394,7 +394,7 @@ onMounted(() => run(load));
                 </el-tag>
               </div>
               <p>
-                原生待办仅作为系统任务的同步副本。成员仍需在本系统提交已完成申请，验证通过后系统才会整体完成原生待办。
+                原生待办仅作为系统任务的同步副本。成员仍需在本系统提交完成申请，验证通过后系统才会整体完成原生待办。
               </p>
               <el-alert
                 v-for="permission in (nativeTodo?.permissions || []).filter(
@@ -627,6 +627,15 @@ onMounted(() => run(load));
               v-model="reminders.verification_hours"
               :min="1"
               :max="720" /></el-form-item
+          ><el-form-item class="span-2" label="任务周报与月报推送"
+            ><el-switch
+              v-model="reminders.periodic_reports_enabled"
+              active-text="每周一及月初1日9点推送"
+              inactive-text="关闭"
+            />
+            <p class="muted small">
+              每周一上午9点推送上周与本月至今个人任务周报；每月1日上午9点推送上月个人任务月报（1日恰逢周一自动合并为一条；2026-12-07 同步包含11月月报）。
+            </p> </el-form-item
           ><el-form-item v-if="reminders.daily_enabled" label="逾期每日汇总"
             ><el-switch v-model="reminders.overdue_enabled" /></el-form-item
           ><el-button type="primary" @click="run(saveReminders)"

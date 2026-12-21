@@ -16,6 +16,7 @@ const props = defineProps<{
   placeholder?: string;
   disabled?: boolean;
   includeInactive?: boolean;
+  restorableInactiveIds?: string[];
   popperClass?: string;
   openAbove?: boolean;
   allowedIds?: string[];
@@ -62,6 +63,9 @@ const selectedPeople = computed(() => {
       },
   );
 });
+function canSelectInactive(person: any) {
+  return props.includeInactive || props.restorableInactiveIds?.includes(person.id);
+}
 const visibleOptions = computed(() => {
   const selected = new Set(
     (Array.isArray(props.modelValue)
@@ -77,8 +81,8 @@ const visibleOptions = computed(() => {
   const result = allOptions.value.filter(
     (item: any) =>
       selected.has(item.id) ||
-      (isEmployeeAccount(item) &&
-        (props.includeInactive || item.active) &&
+      ((isEmployeeAccount(item) || props.restorableInactiveIds?.includes(item.id)) &&
+        (canSelectInactive(item) || item.active) &&
         (!props.allowedIds || props.allowedIds.includes(item.id)) &&
         (!term || item.search.includes(term))),
   );
@@ -431,7 +435,7 @@ function onPaste(event: ClipboardEvent) {
   const eligible = allOptions.value.filter(
     (user: any) =>
       isEmployeeAccount(user) &&
-      (props.includeInactive || user.active) &&
+      (canSelectInactive(user) || user.active) &&
       (!props.allowedIds || props.allowedIds.includes(user.id)),
   );
   const result = pastedPeople(text, eligible);
@@ -557,7 +561,7 @@ function onPaste(event: ClipboardEvent) {
         v-show="isEmployeeAccount(u)"
         :key="u.id"
         :value="u.id"
-        :disabled="!u.active && !includeInactive"
+        :disabled="!u.active && !canSelectInactive(u)"
         :label="u.label"
     /></el-select>
     <span v-if="reorderable" class="people-order-status" aria-live="polite">{{

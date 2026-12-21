@@ -43,3 +43,14 @@ def continuation_origin(item, items):
     if item.get("section") == "review":
         return "review"
     return "extension" if is_unfinished_extension(item, items) else "new"
+
+
+def minutes_display(snapshot, tasks_only=False):
+    if not snapshot.get('direct_tasks'):
+        return snapshot
+    items=[i for i in snapshot.get('items',[]) if not tasks_only or i['section']=='new']
+    for row in snapshot['direct_tasks']:
+        items.append({**row, 'section':'review','category':'领导直派',
+            'content':'\n'.join(filter(None,[row.get('content'),row.get('requirements')])),
+            'notes':'\n'.join(filter(None,['派发人：'+(row.get('issuer_name') or '—'),row.get('notes')]))})
+    return {**snapshot,'items':items,'direct_tasks':[]}

@@ -75,6 +75,8 @@ class MeetingKind(Flowable):
 
 
 def render_minutes_pdf(snapshot):
+    from app.services.meeting_items import minutes_display
+    snapshot=minutes_display(snapshot)
     if FONT not in pdfmetrics.getRegisteredFontNames():
         font_path = Path(__file__).resolve().parents[1] / "assets/fonts/NotoSansSC.ttf"
         pdfmetrics.registerFont(TTFont(FONT, str(font_path)))
@@ -295,11 +297,65 @@ def render_minutes_pdf(snapshot):
             ]
         )
     )
+    def direct_tasks_table():
+        dtasks = snapshot.get("direct_tasks") or []
+        if not dtasks:
+            return None
+        d_headers = ["序号", "任务内容（领导直接派发）", "责任人", "计划完成时间", "当前状态", "派发人 / 输出物"]
+        rows = [[p("领导直接派发任务（同步跟踪）", band_style), "", "", "", "", ""], [p(v, head_style) for v in d_headers]]
+        for number, dt in enumerate(dtasks, 1):
+            content = markup(dt.get("content", ""))
+            if dt.get("requirements"):
+                content += '<br/><font size="8" color="#555555">要求：' + markup(dt["requirements"]) + "</font>"
+            st = dt.get("status", "") or ""
+            st_style = ParagraphStyle(
+                "DirectStatus",
+                parent=center,
+                textColor={"已完成": colors.HexColor("#15803D"), "未完成": colors.HexColor("#D62929")}.get(st, colors.black),
+            )
+            meta = []
+            if dt.get("issuer_name"):
+                meta.append("派发人：" + dt["issuer_name"])
+            if dt.get("deliverable"):
+                meta.append("输出物：" + dt["deliverable"])
+            rows.append([
+                p(number, center),
+                Paragraph(content, body),
+                p("\n".join(dt.get("owner_names", [])), center),
+                p(dt.get("due_date", ""), center),
+                p(st, st_style),
+                p("\n".join(meta)),
+            ])
+        commands = base_style() + [
+            ("SPAN", (0, 0), (-1, 0)),
+            ("BACKGROUND", (0, 0), (-1, 0), BLUE),
+            ("LINEABOVE", (0, 1), (-1, 1), 0.5, GRID),
+            ("LEFTPADDING", (0, 1), (0, -1), 3),
+            ("RIGHTPADDING", (0, 1), (0, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, 0), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+            ("VALIGN", (0, 2), (-1, -1), "TOP"),
+        ]
+        tbl = MinutesTaskTable(
+            rows,
+            colWidths=column_widths,
+            minRowHeights=[27, 32] + [25] * (len(rows) - 2),
+            repeatRows=(1,),
+            splitByRow=1,
+            splitInRow=1,
+            hAlign="CENTER",
+        )
+        tbl.setStyle(TableStyle(commands))
+        return tbl
+
     story.extend([
         decisions,
         task_table("review", "上次会议核心工作部署内容"),
-        task_table("new", "本次会议核心工作部署内容"),
     ])
+    dt_table = direct_tasks_table()
+    if dt_table is not None:
+        story.append(dt_table)
+    story.append(task_table("new", "本次会议核心工作部署内容"))
     recorder_style = ParagraphStyle("MinutesRecorder", parent=body, fontSize=8, alignment=TA_LEFT)
     recorder = p("编制人：" + snapshot.get("recorder_name", ""), recorder_style)
     recorder.spaceBefore = 10

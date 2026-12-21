@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.error_messages import http_error_response, unexpected_error_response, validation_response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.business_role_api import router as business_role_router
@@ -26,6 +26,7 @@ from app.core.login_throttle import LoginThrottle
 from app.core.security import admin_user, current_user, issue_token, passwords
 from app.department_leader_api import router as department_leader_router
 from app.direct_reports_api import router as direct_reports_router
+from app.periodic_task_reports_api import router as periodic_task_reports_router
 from app.employee_role_api import router as employee_role_router
 from app.extra_api import router as extra_router
 from app.historical_backfill_api import router as historical_backfill_router
@@ -169,6 +170,7 @@ app.include_router(task_management_router)
 app.include_router(native_todo_router)
 app.include_router(report_access_router)
 app.include_router(direct_reports_router)
+app.include_router(periodic_task_reports_router)
 app.include_router(employee_role_router)
 app.include_router(department_leader_router)
 app.include_router(meeting_sheet_import_router)
@@ -696,12 +698,297 @@ def meetings(
 @app.post("/api/meetings")
 def add_meeting(body: MeetingDraft, db: Session = Depends(get_db), user: User = Depends(current_user)):
     meeting = create_meeting(db, user, body)
-    return {**record(meeting), "can_delete": can_delete_meeting(db, user, meeting)}
+    from app.services.meeting_direct_tasks import resolve_meeting_direct_tasks
+    return {**record(meeting), 'can_delete': can_delete_meeting(db,user,meeting),
+            'direct_tasks':resolve_meeting_direct_tasks(db,meeting,meeting.draft,actor=user)}
 
 
 @app.post("/api/meetings/{identifier}/continue")
 def add_followup_meeting(identifier: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     return record(continue_meeting(db, user, identifier))
+
+
+def inactive_users_for_meeting(db: Session, meeting: Meeting, snapshot: dict | None = None) -> dict[str, str]:
+    uids = set()
+    for source in (meeting.draft or {}, snapshot or {}):
+        for role in ("host_id", "recorder_id", "reviewer_id"):
+            if source.get(role):
+                uids.add(source[role])
+        for key in ("attendee_ids", "online_attendee_ids", "recipient_ids", "cc_ids"):
+            for uid in source.get(key, []) or []:
+                uids.add(uid)
+        for item in source.get("items", []) or []:
+            for uid in item.get("owner_ids", []) or []:
+                uids.add(uid)
+            if item.get("verifier_id"):
+                uids.add(item["verifier_id"])
+    if not uids:
+        return {}
+    return {
+        person.id: person.name
+        for person in db.scalars(select(User).where(User.id.in_(uids), User.active.is_(False)))
+    }
+
+
+class HandoverOwnerRequest(BaseModel):
+    task_id: str
+    from_user_id: str
+    to_user_id: str | None = None
+    remove_owner: bool = False
+    apply_all_in_meeting: bool = False
+    reason: str = ""
+
+
+@app.post("/api/meetings/{identifier}/handover-owner")
+def handover_meeting_owner(
+    identifier: str,
+    body: HandoverOwnerRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    from copy import deepcopy
+    from app.services.business import audit, owner_ids as get_owner_ids, task_snapshot
+
+    meeting = locked_get(db, Meeting, identifier)
+    if not meeting:
+        raise HTTPException(404, "会议不存在")
+    meeting_access(db, user, meeting, edit=True)
+    if not meeting.has_draft:
+        raise HTTPException(409, "已发布会议请先进入修订后再转派")
+    from_user = db.get(User, body.from_user_id)
+    if not from_user:
+        raise HTTPException(404, "原责任人不存在")
+    if body.remove_owner:
+        if not user.is_admin:
+            raise HTTPException(403, "仅系统管理员可删除会议纪要的责任人")
+        to_user = None
+    else:
+        if not from_user.active and not user.is_admin:
+            raise HTTPException(403, "仅系统管理员可转派已离职责任人")
+        if not body.to_user_id:
+            raise HTTPException(422, "请选择新接手人")
+        if body.from_user_id == body.to_user_id:
+            raise HTTPException(422, "新接手人不能与原责任人相同")
+        to_user = db.get(User, body.to_user_id)
+        if not to_user or not to_user.active:
+            raise HTTPException(422, "新接手人不存在或已停用，请选择在职人员")
+
+    draft = deepcopy(meeting.draft or {})
+    items = draft.get("items", [])
+    target_items = [
+        item
+        for item in items
+        if item.get("section") == "review"
+        and item.get("task_id")
+        and body.from_user_id in (item.get("owner_ids") or [])
+        and (body.apply_all_in_meeting or item.get("task_id") == body.task_id)
+    ]
+    if not target_items:
+        raise HTTPException(404, "未找到需要转派的任务记录")
+
+    default_reason = (
+        f"管理员删除责任人：{from_user.name}"
+        if body.remove_owner
+        else (
+            f"离职交接：{from_user.name} → {to_user.name}"
+            if not from_user.active
+            else f"会议转派：{from_user.name} → {to_user.name}"
+        )
+    )
+    reason_text = (body.reason or "").strip() or default_reason
+
+    handed_over_task_ids = set()
+    skipped_closed = 0
+    for item in target_items:
+        tid = item["task_id"]
+        task = locked_get(db, Task, tid)
+        if not task:
+            continue
+        if task.closed_at:
+            if not body.apply_all_in_meeting:
+                raise HTTPException(422, "该任务已关闭或已完成，不支持转派责任人")
+            skipped_closed += 1
+            continue
+        if tid not in handed_over_task_ids:
+            before = task_snapshot(db, task)
+            current_owners = get_owner_ids(db, task)
+            if body.remove_owner:
+                new_owners = [uid for uid in current_owners if uid != body.from_user_id]
+                if not new_owners:
+                    if not body.apply_all_in_meeting:
+                        raise HTTPException(422, "该任务仅剩一名责任人，不能直接删除，请使用转派")
+                    skipped_closed += 1
+                    continue
+            else:
+                new_owners = []
+                for uid in current_owners:
+                    replacement_uid = body.to_user_id if uid == body.from_user_id else uid
+                    if replacement_uid not in new_owners:
+                        new_owners.append(replacement_uid)
+                if body.to_user_id not in new_owners:
+                    new_owners.append(body.to_user_id)
+            db.execute(delete(TaskOwner).where(TaskOwner.task_id == task.id))
+            for uid in new_owners:
+                db.add(TaskOwner(task_id=task.id, user_id=uid))
+            task.version += 1
+            db.flush()
+            after = task_snapshot(db, task)
+            db.add(
+                TaskVersion(
+                    task_id=task.id,
+                    number=task.version,
+                    snapshot=after,
+                    reason=reason_text,
+                    actor_id=user.id,
+                    source_meeting_id=meeting.id,
+                )
+            )
+            audit(db, user, "task.handover", task, before=before, after=after, reason=reason_text)
+            handed_over_task_ids.add(tid)
+
+        if body.remove_owner:
+            new_item_owners = [uid for uid in item.get("owner_ids", []) if uid != body.from_user_id]
+            if not new_item_owners:
+                continue
+            item["owner_ids"] = new_item_owners
+            if "owner_names" in item:
+                names_map = {u.id: u.name for u in db.scalars(select(User).where(User.id.in_(new_item_owners)))}
+                item["owner_names"] = [names_map.get(uid, uid) for uid in new_item_owners]
+            item["task_version"] = task.version
+            if isinstance(item.get("owner_results"), dict):
+                item["owner_results"].pop(body.from_user_id, None)
+        else:
+            new_item_owners = []
+            for uid in item.get("owner_ids", []):
+                replacement_uid = body.to_user_id if uid == body.from_user_id else uid
+                if replacement_uid not in new_item_owners:
+                    new_item_owners.append(replacement_uid)
+            item["owner_ids"] = new_item_owners
+            if "owner_names" in item:
+                names_map = {u.id: u.name for u in db.scalars(select(User).where(User.id.in_(new_item_owners)))}
+                item["owner_names"] = [names_map.get(uid, uid) for uid in new_item_owners]
+            item["task_version"] = task.version
+            if isinstance(item.get("owner_results"), dict) and body.from_user_id in item["owner_results"]:
+                val = item["owner_results"].pop(body.from_user_id)
+                item["owner_results"].setdefault(body.to_user_id, val)
+
+    if not handed_over_task_ids:
+        raise HTTPException(422, "没有可转派的未关闭任务")
+
+    if not from_user.active:
+        for list_key in ("attendee_ids", "online_attendee_ids"):
+            if body.from_user_id in (draft.get(list_key) or []):
+                draft[list_key] = [u for u in draft[list_key] if u != body.from_user_id]
+
+    meeting.draft = draft
+    meeting.draft_version += 1
+    db.flush()
+    return {
+        "handed_over_count": len(handed_over_task_ids),
+        "skipped_closed_count": skipped_closed,
+        "draft_version": meeting.draft_version,
+        "from_name": from_user.name,
+        "to_name": to_user.name if to_user else "",
+        "removed_owner": body.remove_owner,
+    }
+
+
+def review_task_states_for_meeting(db: Session, meeting: Meeting, snapshot: dict | None = None) -> dict[str, dict]:
+    task_ids = {
+        item["task_id"]
+        for source in (meeting.draft or {}, snapshot or {})
+        for item in source.get("items", [])
+        if item.get("section") == "review" and item.get("task_id")
+    }
+    if not task_ids:
+        return {}
+    tasks = {task.id: task for task in db.scalars(select(Task).where(Task.id.in_(task_ids)))}
+    if not tasks:
+        return {}
+    ranked = (
+        select(
+            CompletionRequest.id.label("id"),
+            func.row_number()
+            .over(
+                partition_by=CompletionRequest.task_id,
+                order_by=(CompletionRequest.created_at.desc(), CompletionRequest.id.desc()),
+            )
+            .label("rank"),
+        )
+        .where(CompletionRequest.task_id.in_(tasks))
+        .subquery()
+    )
+    latest_requests = {
+        req.task_id: req
+        for req in db.scalars(
+            select(CompletionRequest)
+            .join(ranked, ranked.c.id == CompletionRequest.id)
+            .where(ranked.c.rank == 1)
+        )
+    }
+    user_ids = set()
+    evidence_ids = set()
+    for req in latest_requests.values():
+        if req.applicant_id:
+            user_ids.add(req.applicant_id)
+        if req.verifier_id:
+            user_ids.add(req.verifier_id)
+        for att_id in req.evidence_ids or []:
+            evidence_ids.add(att_id)
+    user_names = (
+        {person.id: person.name for person in db.scalars(select(User).where(User.id.in_(user_ids)))}
+        if user_ids
+        else {}
+    )
+    attachments = (
+        {att.id: att for att in db.scalars(select(Attachment).where(Attachment.id.in_(evidence_ids)))}
+        if evidence_ids
+        else {}
+    )
+    result = {}
+    for task_id, task in tasks.items():
+        req = latest_requests.get(task_id)
+        if task.closed_at and req and req.state == "approved":
+            state = "closed_approved"
+        elif task.closed_at:
+            state = "closed"
+        elif req and req.state == "pending":
+            state = "pending_verification"
+        else:
+            state = "open"
+        req_payload = None
+        if req:
+            evidences = []
+            for att_id in req.evidence_ids or []:
+                att = attachments.get(att_id)
+                if att:
+                    evidences.append(
+                        {
+                            "id": att.id,
+                            "filename": att.filename,
+                            "mime_type": att.mime_type,
+                            "size": att.size,
+                        }
+                    )
+            req_payload = {
+                "id": req.id,
+                "state": req.state,
+                "applicant_name": user_names.get(req.applicant_id, ""),
+                "verifier_name": user_names.get(req.verifier_id, "") if req.verifier_id else "",
+                "explanation": req.explanation or "",
+                "opinion": req.opinion or "",
+                "created_at": req.created_at.isoformat() if req.created_at else None,
+                "verified_at": req.verified_at.isoformat() if req.verified_at else None,
+                "evidences": evidences,
+            }
+        result[task_id] = {
+            "task_id": task.id,
+            "task_status": task.status,
+            "closed_at": task.closed_at.isoformat() if task.closed_at else None,
+            "state": state,
+            "completion_request": req_payload,
+        }
+    return result
 
 
 @app.get("/api/meetings/{identifier}")
@@ -806,6 +1093,8 @@ def get_meeting(identifier: str, db: Session = Depends(get_db), user: User = Dep
             "my_edit_request": record(my_request) if my_request else None,
             "pending_edit_requests": pending_requests,
             "notifications": notifications,
+            "review_task_states": review_task_states_for_meeting(db, meeting, snapshot),
+            "inactive_users": inactive_users_for_meeting(db, meeting, snapshot),
             "attachments": [
                 record(a, ("storage_key",))
                 for a in db.scalars(select(Attachment).where(Attachment.meeting_id == identifier))
@@ -819,6 +1108,11 @@ def get_meeting(identifier: str, db: Session = Depends(get_db), user: User = Dep
     from app.services.historical_backfill import history_for_meeting
 
     view["backfill_history"] = history_for_meeting(db, user, meeting)
+    from app.services.meeting_direct_tasks import resolve_meeting_direct_tasks
+
+    view["direct_tasks"] = resolve_meeting_direct_tasks(
+        db, meeting, meeting.draft, actor=user
+    ) if can_edit and meeting.has_draft else (snapshot or {}).get('direct_tasks',[])
     return view
 
 
@@ -1359,7 +1653,9 @@ def edit_meeting(
     identifier: str, body: SaveDraft, db: Session = Depends(get_db), user: User = Depends(current_user)
 ):
     meeting = save_meeting(db, user, identifier, body.draft, body.expected_version)
-    return {**record(meeting), "can_delete": can_delete_meeting(db, user, meeting)}
+    from app.services.meeting_direct_tasks import resolve_meeting_direct_tasks
+    return {**record(meeting), 'can_delete': can_delete_meeting(db,user,meeting),
+            'direct_tasks':resolve_meeting_direct_tasks(db,meeting,meeting.draft,actor=user)}
 
 
 class ArchiveSeriesChange(BaseModel):
@@ -1460,7 +1756,10 @@ def tasks(
             display_status != "关闭",
             or_(
                 Task.source_meeting_id.is_(None),
-                Task.id.in_([identifier for identifier, ctx in contexts.items() if ctx["is_current"]]),
+                and_(
+                    Task.id.in_([identifier for identifier, ctx in contexts.items() if ctx["is_current"]]),
+                    display_status.in_(["未到期验证", "到期未验证"]),
+                ),
             ),
         )
     if state:
@@ -1598,11 +1897,16 @@ class DirectAssignmentCreate(BaseModel):
     due_date: date
     owner_ids: list[str] = Field(min_length=1, max_length=50)
     verifier_id: str
+    issuer_id: str | None = None
+    series_id: str | None = None
 
 
 @app.get("/api/direct-assignments/options")
 def direct_assignment_options(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    from app.services.senior_meetings import SENIOR_PARTICIPANTS
+
     allowed = direct_assignees(db, user)
+    all_active = list(db.scalars(select(User).where(User.active.is_(True)).order_by(User.name)))
     return {
         "can_assign": bool(allowed),
         "scope": "all" if can_dispatch_companywide(db, user) else "department",
@@ -1611,6 +1915,21 @@ def direct_assignment_options(db: Session = Depends(get_db), user: User = Depend
         "wecom_bound": bool(user.wecom_id),
         "wecom_notifications_enabled": external_notifications_enabled(db)
         or get_settings().wecom_direct_notifications_enabled,
+        "default_issuer_id": user.id,
+        "series": [
+            {"id": s.id, "name": s.name, "department_id": s.department_id}
+            for s in db.scalars(select(MeetingSeries).order_by(MeetingSeries.name))
+        ],
+        "senior_issuer_ids": list(SENIOR_PARTICIPANTS),
+        "issuers": [
+            {
+                "id": person.id,
+                "name": person.name,
+                "department_id": person.department_id,
+                "is_senior": person.id in SENIOR_PARTICIPANTS,
+            }
+            for person in all_active
+        ],
         "users": [
             {
                 "id": person.id,
@@ -1681,8 +2000,12 @@ def create_direct_assignment(
     allowed = {person.id for person in direct_assignees(db, user)}
     if not allowed:
         raise HTTPException(403, "当前账号没有派发权限，请联系系统管理员授权")
+    if body.series_id and not db.scalar(visible_series(db,user).where(MeetingSeries.id==body.series_id)):
+        raise HTTPException(403,'所选会议系列不存在或无权查看')
+    issuer_id = body.issuer_id or user.id
+    issuer = active_user(db, issuer_id)
     owners = set(body.owner_ids)
-    if not owners <= allowed or body.verifier_id not in allowed | {user.id}:
+    if not owners <= allowed or body.verifier_id not in allowed | {user.id, issuer.id}:
         raise HTTPException(403, "责任人或验证人不在可派发范围")
     content = body.content.strip()
     if not content:
@@ -1697,10 +2020,11 @@ def create_direct_assignment(
         content=content,
         requirements=body.requirements.strip(),
         deliverable=body.deliverable.strip(),
-        department_id=departments.pop() if len(departments) == 1 else user.department_id,
+        department_id=departments.pop() if len(departments) == 1 else issuer.department_id,
         source_meeting_id=None,
         source_item_id=uid(),
-        issuer_id=user.id,
+        series_id=body.series_id or None,
+        issuer_id=issuer.id,
         due_date=body.due_date,
         verifier_id=body.verifier_id,
         status="未完成" if body.due_date and body.due_date < today() else "未到期",
@@ -1783,6 +2107,13 @@ def get_task(identifier: str, db: Session = Depends(get_db), user: User = Depend
                 .order_by(TaskVersion.number.desc())
             )
         ],
+        "my_apply_count": db.scalar(
+            select(func.count(CompletionRequest.id)).where(
+                CompletionRequest.task_id == identifier,
+                CompletionRequest.applicant_id == user.id,
+            )
+        ) or 0,
+        "max_apply_count": 3,
         "requests": [
             record(r)
             for r in db.scalars(
@@ -2372,6 +2703,205 @@ def download(identifier: str, db: Session = Depends(get_db), user: User = Depend
     from app.services.exports import attachment_filename
 
     return FileResponse(path, filename=attachment_filename(attachment, db), media_type=attachment.mime_type)
+
+
+_ONLYOFFICE_PREVIEW_EXTS = {
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "odt", "ods", "odp", "rtf", "csv",
+}
+
+
+def _oo_b64url(data: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _oo_sign_source_token(identifier: str, expires_at: int) -> str:
+    import hashlib
+    import hmac
+    secret = get_settings().jwt_secret.encode("utf-8")
+    msg = f"oo-src:{identifier}:{expires_at}".encode("utf-8")
+    sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+    return f"{expires_at}.{sig}"
+
+
+def _oo_verify_source_token(identifier: str, token: str) -> bool:
+    import hashlib
+    import hmac
+    import time
+    parts = (token or "").split(".", 1)
+    if len(parts) != 2 or not parts[0].isdigit():
+        return False
+    expires_at = int(parts[0])
+    if expires_at < int(time.time()):
+        return False
+    expected = _oo_sign_source_token(identifier, expires_at)
+    return hmac.compare_digest(expected, token)
+
+
+def _oo_jwt(payload: dict, secret: str) -> str:
+    import hashlib
+    import hmac
+    import json
+    header_b64 = _oo_b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _oo_b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{header_b64}.{payload_b64}.{_oo_b64url(sig)}"
+
+
+def _resolve_authorized_attachment(identifier: str, db: Session, user: User):
+    attachment = db.get(Attachment, identifier)
+    if not attachment:
+        raise HTTPException(404, "附件不存在")
+    if attachment.kind == "original" and not user.is_admin:
+        raise HTTPException(403, "原工作簿可能包含多个部门资料，仅管理员可下载")
+    if attachment.meeting_id:
+        related_meeting = db.get(Meeting, attachment.meeting_id)
+        meeting_access(db, user, related_meeting)
+        if not file_allowed(db, user, related_meeting, "download"):
+            raise HTTPException(403, "没有下载会议附件的权限")
+    if not user.is_admin and attachment.uploader_id != user.id:
+        if attachment.meeting_id:
+            meeting = db.get(Meeting, attachment.meeting_id)
+            meeting_access(db, user, meeting)
+            if not meeting_attachment_visible(
+                user,
+                meeting,
+                attachment,
+                visible_meeting_attachment_ids(db, user, meeting),
+                meeting_allowed(db, user, meeting, "view"),
+            ):
+                raise HTTPException(403, "该附件尚未随会议发布")
+        elif attachment.task_id:
+            task_access(db, user, db.get(Task, attachment.task_id))
+        else:
+            raise HTTPException(403, "无权查看此文件")
+    path = (get_settings().storage_dir / attachment.storage_key).resolve()
+    if not path.is_relative_to(get_settings().storage_dir.resolve()) or not path.is_file():
+        raise HTTPException(404, "文件不可用")
+    return attachment, path
+
+
+@app.get("/api/files/{identifier}/onlyoffice-source")
+def onlyoffice_source(identifier: str, token: str = Query(...), db: Session = Depends(get_db)):
+    if not _oo_verify_source_token(identifier, token):
+        raise HTTPException(403, "凭证临时链接已失效")
+    attachment = db.get(Attachment, identifier)
+    if not attachment:
+        raise HTTPException(404, "附件不存在")
+    path = (get_settings().storage_dir / attachment.storage_key).resolve()
+    if not path.is_relative_to(get_settings().storage_dir.resolve()) or not path.is_file():
+        raise HTTPException(404, "文件不可用")
+    return FileResponse(path, filename=attachment.filename, media_type=attachment.mime_type)
+
+
+@app.get("/api/files/{identifier}/preview")
+def preview_attachment(identifier: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    import json
+    import os
+    import time
+    import urllib.parse
+    import urllib.request
+
+    attachment, path = _resolve_authorized_attachment(identifier, db, user)
+    mime = (attachment.mime_type or "").lower()
+    ext = attachment.filename.rsplit(".", 1)[-1].lower() if "." in attachment.filename else ""
+    if mime.startswith("image/") or mime == "application/pdf" or ext == "pdf" or mime.startswith("text/"):
+        media = "application/pdf" if ext == "pdf" else (attachment.mime_type or "application/octet-stream")
+        return FileResponse(
+            path,
+            media_type=media,
+            headers={"Content-Disposition": "inline", "Cache-Control": "private, max-age=300"},
+        )
+    if ext not in _ONLYOFFICE_PREVIEW_EXTS:
+        raise HTTPException(415, "该文件格式暂不支持在线预览，请点击下载查看")
+
+    cache_dir = (get_settings().storage_dir / "preview_cache").resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"{attachment.sha256}-v2.pdf"
+    if cache_file.is_file() and cache_file.stat().st_size > 0:
+        return FileResponse(
+            cache_file,
+            media_type="application/pdf",
+            headers={"Content-Disposition": "inline", "Cache-Control": "private, max-age=300"},
+        )
+
+    oo_url = (os.environ.get("ONLYOFFICE_URL") or "").rstrip("/")
+    cb_base = (os.environ.get("ONLYOFFICE_CALLBACK_BASE") or "").rstrip("/")
+    oo_secret = os.environ.get("ONLYOFFICE_JWT_SECRET") or ""
+    if not oo_url or not cb_base:
+        raise HTTPException(503, "文档预览服务未配置，请点击下载查看")
+
+    src_token = _oo_sign_source_token(attachment.id, int(time.time()) + 120)
+    src_url = f"{cb_base}/api/files/{attachment.id}/onlyoffice-source?token={urllib.parse.quote(src_token)}"
+    payload = {
+        "async": False,
+        "filetype": ext,
+        "key": f"{attachment.sha256[:20]}-{int(time.time())}",
+        "outputtype": "pdf",
+        "title": attachment.filename,
+        "url": src_url,
+    }
+    if ext in {"xls", "xlsx", "ods", "csv"}:
+        payload["spreadsheetLayout"] = {
+            "fitToWidth": 1,
+            "fitToHeight": 0,
+            "orientation": "landscape",
+            "gridLines": True,
+            "headings": False,
+            "margins": {
+                "top": "8mm",
+                "bottom": "8mm",
+                "left": "8mm",
+                "right": "8mm",
+            },
+        }
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if oo_secret:
+        jwt_tok = _oo_jwt(payload, oo_secret)
+        payload["token"] = jwt_tok
+        headers["Authorization"] = f"Bearer {jwt_tok}"
+
+    req = urllib.request.Request(
+        f"{oo_url}/ConvertService.ashx",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(502, f"文档预览转换失败，请点击下载查看（{exc}）")
+
+    if data.get("error"):
+        raise HTTPException(502, f"文档预览服务返回错误（代码 {data.get('error')}），请点击下载查看")
+    file_url = data.get("fileUrl")
+    if not file_url:
+        raise HTTPException(502, "文档预览服务未返回结果，请点击下载查看")
+
+    parsed = urllib.parse.urlparse(file_url)
+    oo_parsed = urllib.parse.urlparse(oo_url)
+    rewritten = urllib.parse.urlunparse((
+        oo_parsed.scheme, oo_parsed.netloc, parsed.path, parsed.params, parsed.query, ""
+    ))
+    try:
+        with urllib.request.urlopen(rewritten, timeout=30) as pdf_resp:
+            pdf_bytes = pdf_resp.read()
+    except Exception as exc:
+        raise HTTPException(502, f"预览文件拉取失败，请点击下载查看（{exc}）")
+
+    if not pdf_bytes:
+        raise HTTPException(502, "生成的预览文件为空，请点击下载查看")
+    tmp_file = cache_dir / f"{attachment.sha256}.{int(time.time())}.tmp"
+    tmp_file.write_bytes(pdf_bytes)
+    tmp_file.replace(cache_file)
+    return FileResponse(
+        cache_file,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "inline", "Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.get("/api/admin/notifications")

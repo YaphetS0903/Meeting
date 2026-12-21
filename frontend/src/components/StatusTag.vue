@@ -6,7 +6,7 @@ defineProps<{ value: string }>();
     class="status-tag"
     :class="{
       'is-success': ['已完成', '关闭', '已关闭'].includes(value),
-      'is-danger': value === '未完成',
+      'is-danger': ['未完成', '到期未验证'].includes(value),
       'is-muted': value === '不统计',
     }"
     >{{ value }}</span
